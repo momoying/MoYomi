@@ -583,14 +583,18 @@ class ToolsPageMixin:
             self.append_tool_log("INFO", f"准备启动{TOOL_LABELS[self.active_tool]}")
 
 
+    def _signal_tool_stop(self) -> None:
+        self.tool_stop_event.set()
+        with self._super_oni_lock:
+            for run in self._super_oni_runs.values():
+                run["stop_event"].set()
+
     def stop_selected_tool(self, _event: Any = None) -> None:
         if not self.tool_running:
             return
-        self.tool_stop_event.set()
+        self._signal_tool_stop()
         if self.active_tool == "super_oni":
             with self._super_oni_lock:
-                for run in self._super_oni_runs.values():
-                    run["stop_event"].set()
                 self._sync_super_oni_controls()
         self.tool_start_button.disabled = True
         self.tool_start_button.content = "停止中"
@@ -681,10 +685,12 @@ class ToolsPageMixin:
                         timing_callback=lambda elapsed, average, count: self.ui_queue.put(
                             ("rokudo_timing", (elapsed, average, count))
                         ),
+                        touch_callback=lambda mode: self.ui_queue.put(("rokudo_touch", mode)),
                     )
                 else:
                     runner = lambda: module.run(stop_event=self.tool_stop_event)
-                result, report = run_task_call(runner, stop_event=self.tool_stop_event)
+                with automation.touch_session(self.settings.get("touch_method")):
+                    result, report = run_task_call(runner, stop_event=self.tool_stop_event)
                 if (report.exception is not None and not report.cancelled
                         and not isinstance(report.exception, ScreenshotUnavailable)):
                     raise report.exception

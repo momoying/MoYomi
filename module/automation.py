@@ -1,20 +1,26 @@
 import ctypes
 import importlib.util
+import math
 import os
 import subprocess
+import tempfile
 import time
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from ctypes import c_int, c_uint, c_wchar_p, c_char_p, POINTER, c_ubyte
 from pathlib import Path
+from queue import Empty, SimpleQueue
 
 import cv2
 import numpy as np
 
+from module import minitouch
 from module.mumu import discover_running_mumu_instances, resolve_mumu_manager_path
 from module.task_execution import ScreenshotUnavailable, check_stopped, in_task_call, record_frame
 
 _NATIVE_OUTPUT_LOCK = threading.RLock()
+_TOUCH_RUN = ContextVar("touch_run", default=None)
 
 
 @contextmanager
@@ -87,7 +93,7 @@ def _suppress_native_output_unlocked():
 def load_config():
     config_data = {
         "adb_path": r"D:\Program Files\Netease\MuMu\nx_main\adb.exe",
-        "adb_port": "127.0.0.1:16384",  # 16384 16416
+        "adb_port": "127.0.0.1:16416",  # 16384 16416
         "screenshot_speed": 0.5,
 
         # MuMu 快速截图配置
@@ -672,6 +678,33 @@ def save_screenshot(output_path: str = "screenshot.png", frame: np.ndarray | Non
     return output_path
 
 
+def capture_screenshots(seconds: float) -> Path:
+    """按当前截图间隔连续截图，返回本次 PNG 序列所在目录。"""
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("截图时长必须为正数")
+    check_stopped()
+
+    root = Path(__file__).resolve().parent / "截图"
+    root.mkdir(exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d_%H%M%S_"), dir=root))
+    interval = float(config.get("screenshot_speed", 0) or 0)
+    deadline = time.monotonic() + seconds
+    index = 1
+    while time.monotonic() < deadline:
+        frame = take_screenshot()
+        if frame is None:
+            raise ScreenshotUnavailable("连续截图中断：无法获取模拟器截图")
+        next_capture = time.monotonic() + interval
+        path = directory / f"{index:05d}.png"
+        if save_screenshot(str(path), frame=frame) is None:
+            raise OSError(f"无法保存截图：{path}")
+        index += 1
+        delay = min(next_capture, deadline) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+    return directory
+
+
 def create_session():
     """复用设备实现，给并行实例独立的配置、ADB 连接、IPC 句柄和帧缓存。"""
     spec = importlib.util.spec_from_file_location("moyomi_device_session", __file__)
@@ -792,13 +825,122 @@ def _run_adb_device_command(arguments, timeout=8, label="ADB命令", *, retry_on
     return False
 
 
+class _MinitouchRun:
+    def __init__(self, resources):
+        self.resources = resources
+        self.target = None
+        self.device = None
+
+    def get_device(self, target):
+        if self.target != target:
+            self.resources.close()
+            self.device = self.resources.enter_context(minitouch.touch_session(*target))
+            self.target = target
+            if self.device is None:
+                print(f"Minitouch 未就绪，使用 ADB（{target[1]}）")
+        if self.device is not None and not self.device.alive:
+            self.resources.close()
+            self.device = None
+            print(f"Minitouch 已断开，使用 ADB（{target[1]}）")
+        return self.device
+
+
+@contextmanager
+def touch_session(method):
+    """为当前任务线程复用触控连接，并在结束时释放。"""
+    with ExitStack() as resources:
+        token = _TOUCH_RUN.set(_MinitouchRun(resources) if method == "minitouch" else None)
+        try:
+            yield
+        finally:
+            _TOUCH_RUN.reset(token)
+
+
+def get_minitouch():
+    touch_run = _TOUCH_RUN.get()
+    return touch_run.get_device((adb_path, adb_port)) if touch_run is not None else None
+
+
 def adb_click(x, y, *, retry_on_failure=True):
+    device = get_minitouch()
+    if device is not None:
+        result = device.tap(int(x), int(y))
+        if result is not None:
+            return result
     return _run_adb_device_command(
         ["shell", "input", "tap", str(x), str(y)],
         timeout=8,
         label="ADB点击",
         retry_on_failure=retry_on_failure,
     )
+
+
+@contextmanager
+def adb_tap_shell():
+    """预热一个任务专用的 ADB shell。就绪失败时由调用方使用普通点击。"""
+    target = (adb_path, adb_port)
+    check_stopped()
+    try:
+        process = subprocess.Popen(
+            [target[0], "-s", target[1], "shell", "-T"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        yield None
+        return
+
+    replies = SimpleQueue()
+    prefix = "moyomi_tap_status:"
+
+    def read_replies():
+        try:
+            with process.stdout:
+                for line in process.stdout:
+                    if line.startswith(prefix):
+                        replies.put(line.strip())
+        finally:
+            replies.put(None)
+
+    def execute(command, timeout):
+        check_stopped()
+        try:
+            process.stdin.write(f"{command}; printf '{prefix}%s\\n' \"$?\"\n")
+            process.stdin.flush()
+        except OSError:
+            return False
+
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            check_stopped()
+            try:
+                return replies.get(timeout=min(remaining, .05)) == f"{prefix}0"
+            except Empty:
+                continue
+        return False
+
+    def tap(x, y):
+        if target != (adb_path, adb_port):
+            return False
+        if process.poll() is not None:
+            return adb_click(x, y, retry_on_failure=False)
+        if execute(f"input tap {int(x)} {int(y)}", timeout=8):
+            return True
+        # 已经尝试发送，不能确定触控是否落下。不要原坐标重发。
+        _invalidate_adb_connection()
+        return False
+
+    reader = threading.Thread(target=read_replies, daemon=True)
+    reader.start()
+    try:
+        yield tap if execute(":", timeout=2) else None
+    finally:
+        process.kill()
+        process.wait()
+        with suppress(OSError):
+            process.stdin.close()
+        reader.join()
 
 
 def click_template_until_disappears(
@@ -916,6 +1058,11 @@ def adb_swipe(start_x, start_y, end_x, end_y, duration_ms=800, *, retry_on_failu
     duration_ms 越大滑动越慢；账号列表使用约 1200ms，避免一次跳过整行。
     """
     duration_ms = max(100, int(duration_ms))
+    device = get_minitouch()
+    if device is not None:
+        result = device.swipe(int(start_x), int(start_y), int(end_x), int(end_y), duration_ms)
+        if result is not None:
+            return result
     return _run_adb_device_command(
         [
             "shell",
@@ -952,4 +1099,5 @@ if __name__ == '__main__':
     frame = take_screenshot()
     # print('take_screenshot frame:', None if frame is None else frame.shape)
     # 需要保存时再调用：
-    save_screenshot("screenshot.png", frame)
+    # save_screenshot("screenshot.png", frame)
+    # capture_screenshots(20)

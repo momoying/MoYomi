@@ -65,6 +65,7 @@ DEFAULT_SETTINGS = {
     "same_region_name": "",
     "cross_region_name": "",
     "screenshot_interval": 0.5,
+    "touch_method": "adb",
     "battle_detection_interval": 2.0,
     "log_max_lines": 300,
     "recovery_retry_count": 1,

@@ -32,6 +32,7 @@ models/
 /error_screenshots/
 /config/baigui/sessions/
 /module/screenshot.png
+/module/截图/
 
 # Temporary files written by atomic JSON saves
 *.tmp

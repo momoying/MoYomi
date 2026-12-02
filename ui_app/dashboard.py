@@ -255,6 +255,11 @@ class AssistantDashboard(
             tooltip="选择 adb.exe",
             on_click=self.pick_adb_path,
         )
+        self.touch_method = ft.Dropdown(
+            label="触控方式",
+            value=self.settings["touch_method"],
+            options=[ft.DropdownOption(key="minitouch", text="Minitouch"), ft.DropdownOption(key="adb", text="ADB")],
+        )
         self.mumu_path_field = ft.TextField(
             label="MuMu 路径",
             value=str(self.settings["mumu_path"]),
@@ -370,6 +375,7 @@ class AssistantDashboard(
             expand=True,
         )
         self.global_setting_controls = [
+            self.touch_method,
             self.adb_path_field,
             self.adb_path_button,
             self.mumu_path_field,

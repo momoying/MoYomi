@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -43,6 +44,35 @@ class _Backend:
 
 
 class ErrorScreenshotTests(unittest.TestCase):
+    def test_timed_capture_saves_fresh_frames_in_separate_runs(self):
+        now = 0.0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        frames = [np.full((3, 5, 3), i, dtype=np.uint8) for i in (30, 60, 90)]
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(automation, "__file__", str(Path(temp_dir) / "automation.py")),
+            patch.dict(automation.config, screenshot_speed=.5),
+            patch.object(automation.time, "monotonic", side_effect=lambda: now),
+            patch.object(automation.time, "sleep", side_effect=advance),
+            patch.object(automation, "take_screenshot", side_effect=frames) as capture,
+        ):
+            first = automation.capture_screenshots(.8)
+            second = automation.capture_screenshots(.2)
+            self.assertAlmostEqual(now, 1)
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.parent, Path(temp_dir).resolve() / "截图")
+            self.assertEqual(capture.call_count, 3)
+            for directory, expected in ((first, frames[:2]), (second, frames[2:])):
+                paths = sorted(directory.glob("*.png"))
+                self.assertEqual(len(paths), len(expected))
+                for path, frame in zip(paths, expected):
+                    decoded = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+                    np.testing.assert_array_equal(decoded, frame)
+
     def test_failure_reporting_does_not_request_new_frame(self):
         backend = _Backend(captured="fresh")
         manager = ErrorScreenshotManager(backend=backend, warning=lambda _: None)

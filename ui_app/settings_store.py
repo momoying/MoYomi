@@ -61,6 +61,8 @@ def load_ui_settings(path: Path = SETTINGS_PATH) -> dict[str, Any]:
     for key in _LEGACY_SCHEDULE_KEYS:
         settings.pop(key, None)
     settings.pop("timeout_screenshot_keep_count", None)
+    if settings.get("touch_method") != "minitouch":
+        settings["touch_method"] = "adb"
     try:
         settings["screenshot_interval"] = min(
             10.0,

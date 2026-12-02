@@ -35,6 +35,10 @@ class RegionSettingsTests(unittest.TestCase):
             dashboard = AssistantDashboard(Mock())
             panel = dashboard._build_global_settings_panel()
             rows = panel.content.controls[-1].controls
+            self.assertIn(dashboard.touch_method, rows)
+            self.assertTrue(any(isinstance(row, ft.Text) and row.value == "minitouch>>ADB" for row in rows))
+            self.assertEqual(dashboard.touch_method.value, "adb")
+            self.assertEqual([option.key for option in dashboard.touch_method.options], ["minitouch", "adb"])
             self.assertTrue(any(
                 isinstance(row, ft.Row)
                 and row.controls == [dashboard.same_region_name, dashboard.cross_region_name]
@@ -49,12 +53,14 @@ class RegionSettingsTests(unittest.TestCase):
                 self.assertTrue(dashboard.same_region_name.error_text or dashboard.cross_region_name.error_text)
             dashboard.same_region_name.value = " 春之樱 "
             dashboard.cross_region_name.value = " 夏之蝉 "
+            dashboard.touch_method.value = "minitouch"
             dashboard._selected_mumu = lambda: {"index": "0", "adb_port": "127.0.0.1:16384"}
             with patch.object(settings_page, "save_ui_settings", side_effect=lambda data: save_ui_settings(data, path)):
                 self.assertTrue(dashboard.save_settings())
             loaded = load_ui_settings(path)
             self.assertEqual(loaded["same_region_name"], "春之樱")
             self.assertEqual(loaded["cross_region_name"], "夏之蝉")
+            self.assertEqual(loaded["touch_method"], "minitouch")
             self.assertIsNone(dashboard.same_region_name.error_text)
             self.assertIsNone(dashboard.cross_region_name.error_text)
             dashboard._set_global_settings_disabled(True)

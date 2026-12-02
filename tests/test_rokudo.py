@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
@@ -7,6 +9,7 @@ import cv2
 import numpy as np
 
 from module.assets import StartupAssets
+from module import minitouch
 from module.task_execution import record_frame, run_task_call
 from tasks.RokuDo import rokudo
 from ui_app.pages.settings import SettingsPageMixin
@@ -35,6 +38,62 @@ def island_map():
 
 
 class RokuDoTests(TestCase):
+    def setUp(self):
+        shell = patch.object(rokudo.automation, "adb_tap_shell", side_effect=lambda: nullcontext(None))
+        self.addCleanup(shell.stop)
+        shell.start()
+
+    def test_minitouch_maps_landscape_to_touch_axes_and_sends_one_tap(self):
+        viewport = (
+            b"DisplayViewport{type=INTERNAL, valid=true, isActive=true, displayId=0, "
+            b"orientation=1, logicalFrame=Rect(0, 0 - 1280, 720)}\n"
+        )
+        process = Mock(
+            poll=Mock(return_value=None),
+            stdout=BytesIO(viewport + b"v 1\n^ 10 720 1280 0\n$ 123\n"),
+        )
+        with patch.object(minitouch.subprocess, "Popen", return_value=process):
+            with minitouch.touch_session("adb.exe", "test-device") as device:
+                self.assertTrue(device.tap(1279, 0))
+                self.assertIsNone(device.tap(1280, 0))
+                process.poll.return_value = 1
+                self.assertIsNone(device.tap(20, 30))
+
+        process.stdin.write.assert_called_once_with(b"d 0 720 1280 0\nc\nu 0\nc\n")
+        process.stdin.close.assert_called_once()
+        process.wait.assert_called_once_with(timeout=1)
+
+    def test_minitouch_swipe_preserves_duration_and_releases_contact(self):
+        process = Mock(poll=Mock(return_value=None))
+        device = minitouch.TouchInput(process, 0, 1280, 720, 1279, 719, 50)
+        with patch.object(minitouch.time, "sleep") as wait:
+            self.assertTrue(device.swipe(10, 20, 210, 220, 100))
+
+        commands = process.stdin.write.call_args.args[0].splitlines()
+        self.assertEqual(commands[:2], [b"d 0 10 20 50", b"c"])
+        self.assertEqual(commands[-4:], [b"m 0 210 220 50", b"c", b"u 0", b"c"])
+        self.assertEqual(sum(int(line.split()[1]) for line in commands if line.startswith(b"w ")), 100)
+        wait.assert_called_once_with(.1)
+
+    def test_trial_uses_adb_if_minitouch_disconnects_before_sending(self):
+        selected = ("map", "神秘", ((30, 40, 50, 60),), "mystery_node")
+        mini_tap = Mock(return_value=None)
+        adb_tap = Mock(return_value=False)
+        backend = Mock()
+        with (
+            patch.object(rokudo.automation, "connect_to_mumu", return_value=True),
+            patch.object(rokudo.automation, "adb_tap_shell", return_value=nullcontext(adb_tap)),
+            patch.object(rokudo.automation, "get_minitouch", return_value=Mock(tap=mini_tap)),
+            patch.object(rokudo, "_wait_for_page", return_value=selected),
+            patch.object(rokudo, "_wait"),
+        ):
+            self.assertFalse(rokudo.run(1, touch_callback=backend))
+
+        mini_tap.assert_called_once()
+        adb_tap.assert_called_once_with(*mini_tap.call_args.args)
+        self.assertEqual([call.args[0] for call in backend.call_args_list],
+                         ["Minitouch", "Minitouch 不可用，使用 常驻 ADB shell"])
+
     def test_starting_in_courtyard_reports_wrong_page_immediately(self):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         marker = rokudo.automation._load_template(StartupAssets.I_MAIN.path)
@@ -93,7 +152,11 @@ class RokuDoTests(TestCase):
             *route,
         ])
 
-        def next_page(expected, _timeout, _stop_event, **_kwargs):
+        def next_page(expected, _timeout, _stop_event, *, previous, **_kwargs):
+            if previous is not None and previous[0] == "map":
+                self.assertEqual(rokudo.automation.config["screenshot_speed"], .20)
+            elif "map" in expected:
+                self.assertEqual(rokudo.automation.config["screenshot_speed"], .30)
             page, node = next(pages)
             self.assertIn(page, expected)
             template = "chaos_node" if page == "map" else page
@@ -227,57 +290,134 @@ class RokuDoTests(TestCase):
                     sign = place_template(snapshot, asset, x, y, scale, brightness=37)
                     self.assertEqual(rokudo._map_node(snapshot), (node, sign, asset.name))
 
-    def test_moving_island_uses_latest_text_box_before_clicking(self):
+    def test_three_island_map_clicks_first_match_during_animation(self):
         map_frame = island_map()
+        place_template(map_frame, rokudo.NODES["鏖战"], 285, 330)
+        place_template(map_frame, rokudo.NODES["混沌"], 645, 416)
         asset = rokudo.NODES["神秘"]
-        first, latest = map_frame.copy(), map_frame.copy()
-        place_template(first, asset, 622, 170, .65)
-        left, top, right, bottom = place_template(latest, asset, 780, 240, .75)
-        first_match = rokudo._recognize(first, rokudo.ROUTE_PAGES)
-        self.assertIsNotNone(first_match)
-        self.assertEqual(first_match[1], "神秘")
-        self.assertEqual(rokudo._map_node(latest, first_match)[0], "神秘")
+        distant, near = map_frame.copy(), map_frame.copy()
+        left, top, right, bottom = place_template(distant, asset, 622, 170, .65)
+        place_template(near, asset, 780, 240, .75)
+        island_tap = Mock(return_value=False)
 
         with (
             patch.object(rokudo.automation, "connect_to_mumu", return_value=True),
-            patch.object(rokudo.DEVICE, "screenshot", side_effect=[first, latest]) as capture,
-            patch.object(rokudo.DEVICE, "click", return_value=False) as click,
+            patch.object(rokudo.automation, "adb_tap_shell", return_value=nullcontext(island_tap)),
+            patch.object(rokudo.DEVICE, "screenshot", side_effect=[distant, near]) as capture,
+            patch.object(rokudo.DEVICE, "click") as click,
             patch.object(rokudo, "_wait"),
             patch.object(rokudo.random, "uniform") as click_delay,
         ):
             self.assertFalse(rokudo.run(1))
 
-        self.assertEqual(capture.call_count, 2)
+        capture.assert_called_once()
         click_delay.assert_not_called()
-        click.assert_called_once()
-        x, y = click.call_args.args
+        click.assert_not_called()
+        island_tap.assert_called_once()
+        x, y = island_tap.call_args.args
         self.assertTrue(left <= x < right and top <= y < bottom, (x, y))
 
-    def test_map_tap_retries_at_fresh_island_coordinates(self):
+    def test_map_tap_rechecks_then_retries_at_fresh_coordinates_up_to_five_times(self):
         frame = Mock()
         frame.shape = (720, 1280, 3)
         selected = ("map", "神秘", ((357, 454, 420, 533),), "mystery_node")
-        shifted = (("神秘", (357, 413, 420, 492), "mystery_node"),
-                   ("神秘", (357, 418, 420, 497), "mystery_node"))
+        areas = (
+            (890, 280, 953, 359),
+            (357, 418, 420, 497),
+            (427, 308, 490, 387),
+            (457, 258, 520, 337),
+            (560, 318, 623, 397),
+        )
+        shifted = [("神秘", area, "mystery_node") for area in areas]
         arrived = ("mystery", None, rokudo.FIXED_CLICK_AREAS["mystery"], "mystery_title")
         expected = rokudo.NODE_PAGES["神秘"]
+        now = 0
+        capture_times = []
+        tap_times = []
 
-        clock = iter(range(30))
-        on_click = Mock()
+        def wait(seconds, _stop_event):
+            nonlocal now
+            now += seconds
+
+        def capture():
+            capture_times.append(round(now, 2))
+            return frame
+
+        def tap(*_args):
+            tap_times.append(round(now, 2))
+            return True
+
         with (
-            patch.object(rokudo.DEVICE, "screenshot", side_effect=[frame, frame, Mock(shape=frame.shape)]),
-            patch.object(rokudo.time, "monotonic", side_effect=lambda: next(clock)),
-            patch.object(rokudo, "_recognize", side_effect=[None, None, arrived]),
+            patch.object(rokudo.DEVICE, "screenshot", side_effect=capture),
+            patch.object(rokudo.time, "monotonic", side_effect=lambda: now),
+            patch.object(rokudo, "_recognize", side_effect=lambda *_: arrived if now >= 4.3 else None),
+            patch.object(rokudo, "_is_map", return_value=True) as verify_map,
             patch.object(rokudo, "_map_node", side_effect=shifted) as locate,
-            patch.object(rokudo, "_wait"),
-            patch.object(rokudo, "_click_match", return_value=True) as click,
+            patch.object(rokudo, "_wait", side_effect=wait),
+            patch.object(rokudo.random, "uniform", return_value=.50),
+            patch.object(rokudo, "_click_match", side_effect=tap) as click,
         ):
-            self.assertEqual(
-                rokudo._wait_for_page(expected, 20, None, previous=selected, click_callback=on_click), arrived
-            )
-        self.assertEqual(locate.call_count, 2)
+            self.assertEqual(rokudo._wait_for_page(expected, 5, None, previous=selected), arrived)
+        self.assertEqual(verify_map.call_count, 5)
+        self.assertEqual(locate.call_count, 5)
         self.assertTrue(all(call.args == (frame, selected) for call in locate.call_args_list))
-        self.assertEqual([call.args[-1] for call in click.call_args_list], [(388, 452), (388, 476)])
+        self.assertEqual(capture_times[:4], [.50, .70, 1.20, 1.40])
+        self.assertEqual(tap_times, [.70, 1.40, 2.10, 2.80, 3.50])
+        self.assertEqual([call.args[-1] for call in click.call_args_list],
+                         [(921, 319), (388, 476), (458, 328), (488, 297), (591, 376)])
+
+    def test_reward_click_areas_stay_clear_of_summon(self):
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        place_template(frame, rokudo.IMAGES["combat_buff"], 1050, 558)
+        choice = rokudo._recognize(frame, ("normal_buff",))
+        self.assertIsNotNone(choice)
+        areas = [choice[2]]
+        areas.extend(rokudo.FIXED_CLICK_AREAS[page]
+                     for page in ("combat_reward", "final_reward", "results"))
+
+        for rectangles in areas:
+            for left, top, right, bottom in rectangles:
+                self.assertLess(left, right)
+                self.assertLess(top, bottom)
+                self.assertTrue(right <= 1095 or bottom <= 565)
+
+    def test_leave_waits_one_second_before_recognition_and_after_a_retry(self):
+        old_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        place_template(old_frame, rokudo.IMAGES["hub_title"], 98, 26)
+        place_template(old_frame, rokudo.IMAGES["leave"], 1150, 620)
+        previous = rokudo._recognize(old_frame, ("hub",))
+        self.assertEqual(previous[3], "leave")
+        map_frame = island_map()
+        place_template(map_frame, rokudo.NODES["神秘"], 650, 320)
+        for map_ready_at, expected_captures, expected_clicks in ((1, [1], []), (2, [1, 2], [1])):
+            with self.subTest(map_ready_at=map_ready_at):
+                now = 0.0
+                capture_times = []
+                click_times = []
+
+                def wait(seconds, _stop_event):
+                    nonlocal now
+                    now += seconds
+
+                def capture():
+                    capture_times.append(now)
+                    return old_frame if now < map_ready_at else map_frame
+
+                def click(*_args):
+                    click_times.append(now)
+                    return True
+
+                with (
+                    patch.object(rokudo.DEVICE, "screenshot", side_effect=capture),
+                    patch.object(rokudo.time, "monotonic", side_effect=lambda: now),
+                    patch.object(rokudo, "_wait", side_effect=wait),
+                    patch.object(rokudo, "_click_match", side_effect=click),
+                ):
+                    match = rokudo._wait_for_page(rokudo.ROUTE_PAGES, 3, None, previous=previous)
+
+                self.assertEqual(match[:2], ("map", "神秘"))
+                self.assertEqual(capture_times, expected_captures)
+                self.assertEqual(click_times, expected_clicks)
 
     def test_reward_popup_retries_in_lower_blank_area_until_page_changes(self):
         def reward_frame(name):

@@ -2,7 +2,8 @@
 
 import random
 import time
-from functools import cache
+from contextlib import ExitStack
+from functools import cache, partial
 
 import cv2
 
@@ -16,11 +17,14 @@ from tasks.RokuDo.assets import IMAGES, ISLANDS, NODES, TEMPLATE_LABELS
 
 DEVICE = TaskDevice(automation)
 POLL_INTERVAL = .12
-MAP_POLL_INTERVAL = .06
+MAP_POLL_INTERVAL = .30
+ISLAND_RECHECK_INTERVAL = .20
+ISLAND_AFTER_CLICK_DELAY = (.40, .60)
+ISLAND_RETRY_LIMIT = 5
 PAGE_TIMEOUT = 15
 BATTLE_TIMEOUT = 60
-ISLAND_RETRY_DELAY = 1.0
 TRANSITION_RECHECK_DELAY = .5
+LEAVE_TRANSITION_DELAY = 1.0
 RETRY_POINT_OFFSETS = (0, 1, -1)
 ISLAND_DOWNSAMPLE = 4
 ISLAND_SCALES = (1, .95, 1.05, .9, 1.1, .85, 1.15, .8, 1.2, .75, .7, .65, .6)
@@ -75,11 +79,14 @@ NEXT_PAGES = {
     "final_reward": ("results",),
     "results": ("start",),
 }
+# 领奖界面消失时，右下角可能已经出现地图的「唤息」。
+SUMMON_SAFE_RIGHT = 1095
+SUMMON_SAFE_BOTTOM = 565
 FIXED_CLICK_AREAS = {
     "mystery": ((14, 22, 71, 78),),
-    "combat_reward": ((35, 245, 475, 555), (760, 245, 1180, 565), (280, 570, 1045, 710)),
-    "final_reward": ((18, 185, 342, 686), (949, 194, 1270, 704), (342, 572, 947, 704)),
-    "results": ((800, 165, 1260, 603), (43, 603, 1095, 715)),
+    "combat_reward": ((35, 245, 475, 555), (760, 245, 1180, SUMMON_SAFE_BOTTOM), (280, 570, 1045, 710)),
+    "final_reward": ((18, 185, 342, 686), (949, 194, 1270, SUMMON_SAFE_BOTTOM), (342, 572, 947, 704)),
+    "results": ((800, 165, 1260, SUMMON_SAFE_BOTTOM), (43, 603, SUMMON_SAFE_RIGHT, 715)),
 }
 # 「选择」模板只含文字和部分边框，按各页面按钮轮廓补齐点击区域。
 CHOICE_PADDING = {
@@ -153,10 +160,13 @@ def _match_island(strokes, reduced, asset, scale):
     return None
 
 
+def _is_map(frame):
+    return bool(_find(frame, "map_title")
+                and (_find(frame, "map_summon_silver") or _find(frame, "map_summon_gold")))
+
+
 def _map_node(frame, previous=None):
-    if not _find(frame, "map_title"):
-        return None
-    if not (_find(frame, "map_summon_silver") or _find(frame, "map_summon_gold")):
+    if not _is_map(frame):
         return None
     (left, top), (right, bottom) = ISLANDS
     nodes = NODES.items()
@@ -231,6 +241,8 @@ def _recognize(frame, expected):
                 left, top, right, bottom = rect
                 pad_left, pad_top, pad_right, pad_bottom = CHOICE_PADDING[page]
                 rect = (left - pad_left, top - pad_top, right + pad_right, bottom + pad_bottom)
+                if page in REWARD_CHOICE_PAGES and rect[3] > SUMMON_SAFE_BOTTOM:
+                    rect = (rect[0], rect[1], min(rect[2], SUMMON_SAFE_RIGHT), rect[3])
             return page, node, FIXED_CLICK_AREAS.get(page, (rect,)), template
     return None
 
@@ -243,11 +255,14 @@ def _wait(seconds, stop_event):
         raise TaskCancelled()
 
 
-def _click_match(match, click_callback, point=None):
-    _, _, areas, template = match
+def _click_match(match, click_callback, point=None, *, island_tap=None):
+    page, _, areas, template = match
     if point is None:
         point = DEVICE.random_point(random.choice(areas))
-    clicked = DEVICE.click(*point, retry_on_failure=False)
+    if page == "map" and island_tap is not None:
+        clicked = island_tap(*point)
+    else:
+        clicked = DEVICE.click(*point, retry_on_failure=False)
     if click_callback is not None:
         click_callback(template, point)
     if clicked is False:
@@ -258,7 +273,7 @@ def _click_match(match, click_callback, point=None):
 
 def _retry_target(frame, previous, retries):
     page = previous[0]
-    offset = RETRY_POINT_OFFSETS[retries]
+    offset = RETRY_POINT_OFFSETS[retries % len(RETRY_POINT_OFFSETS)]
     if page == "map":
         island = _map_node(frame, previous)
         if island is None:
@@ -278,13 +293,28 @@ def _retry_target(frame, previous, retries):
     return match, point
 
 
-def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callback=None):
+def _poll_interval(expected, previous):
+    if previous is not None and previous[0] == "map":
+        return ISLAND_RECHECK_INTERVAL
+    if "map" in expected:
+        return MAP_POLL_INTERVAL
+    return POLL_INTERVAL
+
+
+def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callback=None, click_match=None):
+    click_match = click_match or _click_match
     deadline = time.monotonic() + timeout
-    retry_delay = ISLAND_RETRY_DELAY if previous is not None and previous[0] == "map" else TRANSITION_RECHECK_DELAY
-    retry_at = time.monotonic() + retry_delay
+    island_clicked = previous is not None and previous[0] == "map"
+    leaving = previous is not None and previous[3] == "leave"
+    retry_limit = ISLAND_RETRY_LIMIT if island_clicked else len(RETRY_POINT_OFFSETS)
+    retry_at = None if island_clicked else time.monotonic() + TRANSITION_RECHECK_DELAY
     retries = 0
-    candidate_node = None
-    poll_interval = MAP_POLL_INTERVAL if "map" in expected else POLL_INTERVAL
+    poll_interval = _poll_interval(expected, previous)
+    if island_clicked:
+        _wait(random.uniform(*ISLAND_AFTER_CLICK_DELAY), stop_event)
+    elif leaving:
+        # 离开后画面会短暂停顿，等转场更新再识别，避免把旧按钮当作仍可点击。
+        _wait(LEAVE_TRANSITION_DELAY, stop_event)
     while time.monotonic() < deadline:
         _wait(0, stop_event)
         next_poll = time.monotonic() + poll_interval
@@ -295,29 +325,34 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
                 return None
             match = _recognize(frame, expected)
             if match is not None:
-                page, node, _, _ = match
-                if page != "map" or node == candidate_node:
-                    return match
-                candidate_node = node
-            else:
-                candidate_node = None
-                if expected == ENTRY_PAGES and _match(frame, StartupAssets.I_MAIN):
-                    report_failure("截到的是庭院，请检查所选 MuMu 实例并进入六道之门", frame=frame)
-                    return None
-            if (match is None and previous is not None and retries < len(RETRY_POINT_OFFSETS)
-                    and time.monotonic() >= retry_at):
-                target = _retry_target(frame, previous, retries)
-                if target is None:
-                    retry_at = time.monotonic() + TRANSITION_RECHECK_DELAY
-                else:
-                    retry_match, point = target
-                    _wait(0, stop_event)
-                    if not _click_match(retry_match, click_callback, point):
-                        return None
-                    retries += 1
-                    retry_at = time.monotonic() + retry_delay * 2 ** retries
-        else:
-            candidate_node = None
+                return match
+            if expected == ENTRY_PAGES and _match(frame, StartupAssets.I_MAIN):
+                report_failure("截到的是庭院，请检查所选 MuMu 实例并进入六道之门", frame=frame)
+                return None
+            if previous is not None and retries < retry_limit:
+                if retry_at is None:
+                    # 点岛后先确认仍在地图，下一帧再定位并补点。
+                    if _is_map(frame):
+                        retry_at = next_poll
+                elif time.monotonic() >= retry_at:
+                    target = _retry_target(frame, previous, retries)
+                    if target is not None:
+                        retry_match, point = target
+                        _wait(0, stop_event)
+                        if not click_match(retry_match, click_callback, point):
+                            return None
+                        retries += 1
+                    if island_clicked:
+                        retry_at = None
+                        if target is not None:
+                            _wait(random.uniform(*ISLAND_AFTER_CLICK_DELAY), stop_event)
+                    else:
+                        delay = TRANSITION_RECHECK_DELAY * (2 ** retries if target is not None else 1)
+                        retry_at = time.monotonic() + delay
+                        if leaving and target is not None:
+                            _wait(LEAVE_TRANSITION_DELAY, stop_event)
+        elif island_clicked:
+            retry_at = None
         _wait(max(0, next_poll - time.monotonic()), stop_event)
     if previous is not None:
         _, node, _, template = previous
@@ -328,7 +363,7 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
     return None
 
 
-def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None):
+def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None, touch_callback=None):
     if type(max_runs) is not int or max_runs < 1:
         raise ValueError("最多通关次数必须为正整数")
     if stop_event is not None and stop_event.is_set():
@@ -347,11 +382,34 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None)
     previous = None
     previous_interval = automation.config.get("screenshot_speed", .5)
     set_stage("识别六道之门")
+    resources = ExitStack()
     try:
+        adb_tap = resources.enter_context(automation.adb_tap_shell())
+        using_minitouch = automation.get_minitouch() is not None
+        adb_label = "常驻 ADB shell" if adb_tap is not None else "ADB 单次命令"
+        if touch_callback is not None:
+            touch_callback("Minitouch" if using_minitouch else adb_label)
+
+        def tap_with_fallback(x, y):
+            nonlocal using_minitouch
+            if using_minitouch:
+                device = automation.get_minitouch()
+                result = device.tap(x, y) if device is not None else None
+                if result is not None:
+                    return result
+                using_minitouch = False
+                if touch_callback is not None:
+                    touch_callback(f"Minitouch 不可用，使用 {adb_label}")
+            if adb_tap is not None:
+                return adb_tap(x, y)
+            return DEVICE.click(x, y, retry_on_failure=False)
+
+        island_tap = tap_with_fallback if using_minitouch else adb_tap
+        click_match = partial(_click_match, island_tap=island_tap) if island_tap else _click_match
         while True:
-            automation.config["screenshot_speed"] = MAP_POLL_INTERVAL if "map" in expected else POLL_INTERVAL
+            automation.config["screenshot_speed"] = _poll_interval(expected, previous)
             match = _wait_for_page(expected, timeout, stop_event,
-                                   previous=previous, click_callback=click_callback)
+                                   previous=previous, click_callback=click_callback, click_match=click_match)
             if match is None:
                 return False
             page, node, _, _ = match
@@ -377,7 +435,7 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None)
             if page == "combat_reward":
                 click_delay += .20
             _wait(click_delay, stop_event)
-            if not _click_match(match, click_callback):
+            if not click_match(match, click_callback):
                 return False
             if page == "start":
                 opened_from_entry = True
@@ -394,3 +452,4 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None)
         return True
     finally:
         automation.config["screenshot_speed"] = previous_interval
+        resources.close()

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import subprocess
 import unittest
+from contextlib import nullcontext
+from io import StringIO
 from unittest.mock import Mock, patch
 
 from module import automation
@@ -128,6 +130,43 @@ class AdbConnectionTests(unittest.TestCase):
             self.assertFalse(automation.adb_swipe(10, 20, 30, 40, retry_on_failure=False))
         self.assertEqual(self.run.call_count, 1)
         connect.assert_not_called()
+
+    def test_tap_shell_reuses_process_without_resending_failed_click(self):
+        process = Mock(
+            poll=Mock(return_value=None),
+            stdout=StringIO("moyomi_tap_status:0\nmoyomi_tap_status:0\nmoyomi_tap_status:1\n"),
+        )
+        with patch.object(automation.subprocess, "Popen", return_value=process) as start:
+            with automation.adb_tap_shell() as tap:
+                self.assertTrue(tap(10, 20))
+                self.assertFalse(tap(30, 40))
+
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[0], ["adb.exe", "-s", automation.adb_port, "shell", "-T"])
+        self.assertEqual([call.args[0].split(";")[0] for call in process.stdin.write.call_args_list],
+                         [":", "input tap 10 20", "input tap 30 40"])
+        self.run.assert_not_called()
+        process.wait.assert_called_once()
+
+    def test_global_touch_session_reuses_minitouch_for_taps_and_swipes(self):
+        device = Mock(alive=True)
+        device.tap.side_effect = [True, False]
+        device.swipe.return_value = True
+        self.run.return_value = result()
+        with patch.object(automation.minitouch, "touch_session", return_value=nullcontext(device)) as start:
+            with automation.touch_session("minitouch"):
+                self.assertTrue(automation.adb_click(10, 20))
+                self.assertTrue(automation.adb_swipe(11, 22, 33, 44, 200))
+                self.assertFalse(automation.adb_click(30, 40))
+                self.run.assert_not_called()
+                device.alive = False
+                self.assertTrue(automation.adb_click(50, 60))
+            with automation.touch_session("adb"):
+                self.assertTrue(automation.adb_click(70, 80))
+
+        start.assert_called_once_with(automation.adb_path, automation.adb_port)
+        device.swipe.assert_called_once_with(11, 22, 33, 44, 200)
+        self.assertEqual([call.args[0][-2:] for call in self.run.call_args_list], [["50", "60"], ["70", "80"]])
 
     def test_taskdevice_passes_opt_out_and_preserves_default_backend_calls(self):
         backend = Mock()

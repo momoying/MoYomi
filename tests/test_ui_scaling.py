@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import flet as ft
 
@@ -72,6 +73,26 @@ class WindowScalingTests(unittest.TestCase):
         self.assertIsNone(surface.scale.scale_x)
         self.assertIsNone(surface.scale.scale_y)
         self.assertAlmostEqual(surface.scale.scale, 606 / CANVAS_HEIGHT)
+
+
+class WindowCloseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_close_stops_daily_and_tool_workers_before_destroying_window(self):
+        dashboard = object.__new__(AssistantDashboard)
+        dashboard.stop_event = threading.Event()
+        dashboard.tool_stop_event = threading.Event()
+        dashboard._super_oni_lock = threading.RLock()
+        slot_event = threading.Event()
+        dashboard._super_oni_runs = {1: {"stop_event": slot_event}}
+
+        async def destroy():
+            self.assertTrue(dashboard.stop_event.is_set())
+            self.assertTrue(dashboard.tool_stop_event.is_set())
+            self.assertTrue(slot_event.is_set())
+
+        window = SimpleNamespace(destroy=AsyncMock(side_effect=destroy))
+        dashboard.page = SimpleNamespace(window=window)
+        await dashboard._on_window_event(SimpleNamespace(type=ft.WindowEventType.CLOSE))
+        window.destroy.assert_awaited_once()
 
 
 if __name__ == "__main__":

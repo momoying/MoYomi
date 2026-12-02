@@ -49,7 +49,8 @@ def run_super_oni_targets(settings, targets, stop_event, load_tool, emit):
                 return task.run(stop_event=stop_event, progress_callback=progress,
                                 enable_bonus=target.get("enable_bonus", True))
 
-            result, report = run_task_call(run, stop_event=stop_event)
+            with backend.touch_session(settings.get("touch_method")):
+                result, report = run_task_call(run, stop_event=stop_event)
             success = bool(result) or report.cancelled
             if not success:
                 reason = str(report.exception) if report.exception is not None else report.reason or "执行失败"

@@ -19,6 +19,7 @@ class LayoutMixin:
     def _configure_window(self) -> None:
         self._window_work_area = None
         self.page.window.aspect_ratio = WINDOW_WIDTH / WINDOW_HEIGHT
+        self.page.window.prevent_close = True
         self.page.window.on_event = self._on_window_event
         self.page.on_media_change = self._on_display_metrics_change
         self._fit_window_to_screen(initial=True)
@@ -39,8 +40,12 @@ class LayoutMixin:
         if not initial:
             self._safe_update()
 
-    def _on_window_event(self, event: ft.WindowEvent) -> None:
-        if event.type in {ft.WindowEventType.MOVED, ft.WindowEventType.FOCUS, ft.WindowEventType.RESTORE}:
+    async def _on_window_event(self, event: ft.WindowEvent) -> None:
+        if event.type == ft.WindowEventType.CLOSE:
+            self.stop_event.set()
+            self._signal_tool_stop()
+            await self.page.window.destroy()
+        elif event.type in {ft.WindowEventType.MOVED, ft.WindowEventType.FOCUS, ft.WindowEventType.RESTORE}:
             self._fit_window_to_screen()
 
     def _on_display_metrics_change(self, _event: Any) -> None:

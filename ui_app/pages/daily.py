@@ -934,10 +934,12 @@ class DailyPageMixin:
 
 
     def _controller_worker(self) -> None:
+        from module import automation
+
         writer = LineWriter(lambda line: self.append_log("INFO", line))
         success = False
         try:
-            with redirect_stdout(writer), redirect_stderr(writer):
+            with redirect_stdout(writer), redirect_stderr(writer), automation.touch_session(self.settings.get("touch_method")):
                 success = controller.run(
                     event_callback=self.handle_controller_event,
                     stop_event=self.stop_event,

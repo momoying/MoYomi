@@ -131,6 +131,8 @@ class SettingsPageMixin:
                     spacing=4,
                 ),
                 self.mumu_status,
+                self.touch_method,
+                ft.Text("minitouch>>ADB", size=12, color=COLORS["muted"]),
                 ft.Divider(height=10, color=COLORS["border"]),
                 ft.Text("区服设置", size=12, weight=ft.FontWeight.BOLD),
                 ft.Row(
@@ -961,6 +963,7 @@ class SettingsPageMixin:
             "same_region_name": same_region_name,
             "cross_region_name": cross_region_name,
             "screenshot_interval": interval,
+            "touch_method": "minitouch" if self.touch_method.value == "minitouch" else "adb",
             "battle_detection_interval": battle_interval,
             "log_max_lines": max_lines,
             "recovery_retry_count": recovery_retries,

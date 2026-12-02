@@ -218,6 +218,10 @@ class UiRuntimeMixin:
                             )
                         elif event_type == "rokudo_timing":
                             self._apply_rokudo_timing(*payload)
+                        elif event_type == "rokudo_touch":
+                            self._append_tool_log_now(
+                                "INFO", f"点岛触控使用 {payload}", view=self.rokudo_log_view, source="六道之门",
+                            )
                         elif event_type == "controller_event":
                             self._apply_controller_event(payload)
                         elif event_type == "worker_finished":
