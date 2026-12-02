@@ -63,15 +63,9 @@ LOGIN_STEP_WAIT_SECONDS = 30.0
 LOGIN_ACTION_DELAY_SECONDS = 1.0
 ENTER_GAME_RETRY_SECONDS = 3.0
 ENTER_GAME_DISAPPEAR_CONFIRM_FRAMES = 2
+LOGIN_POPUP_CLOSE_TEMPLATES = ("close_pink", "close_red", "sign_in_close")
 VALID_SYSTEMS = ("IOS", "Android")
 REGION_NAMES = load_region_names()
-REGION_OCR_ALIASES = {
-    "same": (REGION_NAMES["same"],) if REGION_NAMES["same"] else (),
-    # 兼容用户旧配置或 OCR 偶发把“砂”识别成“沙”。
-    "cross": tuple(dict.fromkeys(name for name in (
-        REGION_NAMES["cross"], REGION_NAMES["cross"].replace("砂", "沙"),
-    ) if name)),
-}
 
 Rect = Tuple[int, int, int, int]
 
@@ -99,11 +93,11 @@ def normalize_region(region: str) -> Optional[str]:
         "跨区": "cross",
     }
     aliases.update(
-        (name.lower(), key)
-        for key, names in REGION_OCR_ALIASES.items()
-        for name in names
+        ("".join(name.split()).lower(), key)
+        for key, name in REGION_NAMES.items()
+        if name.strip()
     )
-    return aliases.get(str(region).strip().lower())
+    return aliases.get("".join(str(region).split()).lower())
 
 
 def _get_ocr_engine():
@@ -319,54 +313,53 @@ def _recognize_enter_game(frame) -> tuple[Optional[float], list[str]]:
     return max(conf for _, conf in valid), texts
 
 
+def _match_region_name(recognized: list[tuple[str, float]]) -> Optional[tuple[str, float]]:
+    scores: dict[str, float] = {}
+    for text, confidence in recognized:
+        if confidence >= OCR_MIN_CONFIDENCE:
+            name = "".join(text.split())
+            if name:
+                scores[name] = max(confidence, scores.get(name, 0.0))
+    matches = [
+        (region, scores[name])
+        for region, configured in REGION_NAMES.items()
+        if (name := "".join(configured.split())) in scores
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _recognize_current_region(frame) -> tuple[Optional[str], list[str]]:
     recognized = _ocr_texts_in_region(frame, SERVER_TEXT_REGION)
     texts = [text for text, _ in recognized]
-    for region, aliases in REGION_OCR_ALIASES.items():
-        matches = [
-            confidence
-            for text, confidence in recognized
-            if any(alias in text.replace(" ", "") for alias in aliases)
-            and confidence >= OCR_MIN_CONFIDENCE
-        ]
-        if not matches:
-            continue
-        confidence = max(matches)
-        LOGGER.match(
-            "当前区服",
-            f"OCR:{REGION_NAMES[region]}",
-            confidence,
-            OCR_MIN_CONFIDENCE,
-            SERVER_TEXT_REGION,
-            search_region=SERVER_TEXT_REGION,
-        )
-        return region, texts
-    return None, texts
+    match = _match_region_name(recognized)
+    if match is None:
+        return None, texts
+    region, confidence = match
+    LOGGER.match(
+        "当前区服",
+        f"OCR:{REGION_NAMES[region]}",
+        confidence,
+        OCR_MIN_CONFIDENCE,
+        SERVER_TEXT_REGION,
+        search_region=SERVER_TEXT_REGION,
+    )
+    return region, texts
 
 
 def _recognize_region_cards(
     frame,
 ) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """分别 OCR 左右卡片的区名窄条，返回卡位到区服的映射。"""
+    """分别 OCR 四张卡片的区名窄条，返回卡位到区服的映射。"""
     card_regions: dict[str, str] = {}
     card_texts: dict[str, list[str]] = {}
 
     for position, ocr_region in REGION_CARD_NAME_OCR_REGIONS.items():
         recognized = _ocr_texts_in_region(frame, ocr_region)
         card_texts[position] = [text for text, _ in recognized]
-        candidates: list[tuple[float, str]] = []
-        for region, aliases in REGION_OCR_ALIASES.items():
-            for text, confidence in recognized:
-                normalized_text = text.replace(" ", "")
-                if (
-                    confidence >= OCR_MIN_CONFIDENCE
-                    and any(alias in normalized_text for alias in aliases)
-                ):
-                    candidates.append((confidence, region))
-
-        if not candidates:
+        match = _match_region_name(recognized)
+        if match is None:
             continue
-        confidence, region = max(candidates)
+        region, confidence = match
         card_regions[position] = region
         LOGGER.match(
             "选择区域",
@@ -380,22 +373,41 @@ def _recognize_region_cards(
     return card_regions, card_texts
 
 
+def _handle_login_prompt(frame, system_name: str) -> bool:
+    """处理当前系统和登录弹窗，另一系统的弹窗则等待。"""
+    _, system_rect = _match(frame, system_name)
+    if system_rect is not None:
+        system_label = "IOS" if system_name == "ios" else "Android"
+        _click_region(system_rect, f"{system_label} 系统")
+        time.sleep(LOGIN_ACTION_DELAY_SECONDS)
+        return True
+
+    other_system = "android" if system_name == "ios" else "ios"
+    if _match(frame, other_system)[1] is not None:
+        return True
+
+    _, login_rect = _match(frame, "login")
+    if login_rect is not None:
+        _click_region(login_rect, "登录")
+        time.sleep(LOGIN_ACTION_DELAY_SECONDS)
+        return True
+    return False
+
+
 def _ensure_region(
     system_name: str,
     target_region: str,
     timeout: float = LOGIN_STEP_WAIT_SECONDS,
 ) -> bool:
-    """确认进入游戏页区服；不一致时 OCR 两张角色卡并点击目标区服。"""
+    """确认登录页区服，必要时从已有角色的四张卡中选择。"""
     deadline = time.monotonic() + timeout
     last_frame = None
     last_texts: list[str] = []
-    selecting_region = False
     last_switch_click = float("-inf")
     last_card_click = float("-inf")
     last_card_ocr_attempt = float("-inf")
     last_card_texts: dict[str, list[str]] = {}
     best_selection_score: Optional[float] = None
-    system_label = "IOS" if system_name == "ios" else "Android"
     target_name = REGION_NAMES[target_region]
 
     while time.monotonic() < deadline:
@@ -404,32 +416,12 @@ def _ensure_region(
             continue
         last_frame = frame
 
-        login_score, login_rect = _match(frame, "login")
-        if login_rect is not None:
-            print(f"区服确认前再次识别到登录按钮，匹配分数 {login_score:.3f}")
-            _click_region(login_rect, "登录")
-            selecting_region = False
-            time.sleep(LOGIN_ACTION_DELAY_SECONDS)
-            continue
-
-        system_score, system_rect = _match(frame, system_name)
-        if system_rect is not None:
-            print(
-                f"区服确认前仍识别到{system_label}系统，"
-                f"匹配分数 {system_score:.3f}，重新点击"
-            )
-            _click_region(system_rect, f"{system_label} 系统")
-            selecting_region = False
-            time.sleep(LOGIN_ACTION_DELAY_SECONDS)
-            continue
-
         selection_score, selection_rect = _match(frame, "region_selection")
         if selection_score is not None and (
             best_selection_score is None or selection_score > best_selection_score
         ):
             best_selection_score = selection_score
         if selection_rect is not None:
-            selecting_region = True
             now = time.monotonic()
             if now - last_card_ocr_attempt >= ENTER_GAME_RETRY_SECONDS:
                 last_card_ocr_attempt = now
@@ -442,46 +434,45 @@ def _ensure_region(
                 if len(target_positions) == 1:
                     position = target_positions[0]
                     print(
-                        f"识别到选择区域，匹配分数 {selection_score:.3f}；"
+                        f"识别到选择区域，匹配分数 {selection_score:.3f}，"
                         f"{position} 卡片 OCR 为{target_name}，执行点击"
                     )
                     _click_region(
                         REGION_CARD_CLICK_REGIONS[position],
                         f"切换到{target_name}",
                     )
-                    last_card_click = now
+                    last_card_click = time.monotonic()
                     time.sleep(LOGIN_ACTION_DELAY_SECONDS)
                 elif len(target_positions) > 1:
                     print(
-                        f"[WARN] 左右卡片均被识别为{target_name}，"
-                        f"本轮不点击；OCR 结果: {last_card_texts}"
+                        f"[WARN] 多张卡片匹配{target_name}，等待复查。OCR 结果: {last_card_texts}"
                     )
                 else:
                     print(
-                        f"[WARN] 两张卡片均未确认是{target_name}，"
-                        f"本轮不点击；OCR 结果: {last_card_texts}"
+                        f"[WARN] 四格中尚未确认{target_name}，等待复查。OCR 结果: {last_card_texts}"
                     )
             continue
 
+        if _handle_login_prompt(frame, system_name):
+            last_switch_click = last_card_click = last_card_ocr_attempt = float("-inf")
+            continue
+
         current_region, last_texts = _recognize_current_region(frame)
+        # 角色选择刚关闭时，登录页上的区名可能尚未刷新。
+        if (current_region != target_region
+                and time.monotonic() - max(last_card_click, last_switch_click) < ENTER_GAME_RETRY_SECONDS):
+            continue
+        if _recognize_enter_game(frame)[0] is None:
+            continue
         if current_region == target_region:
             print(f"当前区服已确认是{target_name}")
             return True
-        if current_region is None:
-            continue
 
-        current_name = REGION_NAMES[current_region]
-        now = time.monotonic()
-        if selecting_region:
-            # 选择页消失但仍显示旧区时，等待页面刷新；超时后重新打开切换。
-            if now - last_card_click < ENTER_GAME_RETRY_SECONDS:
-                continue
-            selecting_region = False
-        if now - last_switch_click >= ENTER_GAME_RETRY_SECONDS:
-            print(f"当前区服为{current_name}，目标为{target_name}，点击切换")
-            _click_region(REGION_SWITCH_CLICK_REGION, "切换区服")
-            last_switch_click = now
-            time.sleep(LOGIN_ACTION_DELAY_SECONDS)
+        current_name = REGION_NAMES.get(current_region) or "、".join(last_texts) or "未读到区名"
+        print(f"当前区服识别结果为{current_name}，目标为{target_name}，点击切换")
+        _click_region(REGION_SWITCH_CLICK_REGION, "切换区服")
+        last_switch_click = time.monotonic()
+        time.sleep(LOGIN_ACTION_DELAY_SECONDS)
 
     print(
         f"[ERROR] {timeout:.0f} 秒内未切换到{target_name}，"
@@ -496,15 +487,15 @@ def _ensure_region(
 def _wait_and_enter_game(
     system_name: str,
     timeout: float = LOGIN_STEP_WAIT_SECONDS,
+    *,
+    target_region: str,
 ) -> bool:
-    """优先处理登录弹窗和系统选择，再点击真正可见的“进入游戏”。"""
+    """点击前复核目标区服，并确认进入游戏按钮消失。"""
     deadline = time.monotonic() + timeout
     last_frame = None
     last_texts: list[str] = []
-    enter_game_seen = False
     enter_game_absent_frames = 0
-    last_enter_game_click = float("-inf")
-    system_label = "IOS" if system_name == "ios" else "Android"
+    last_enter_game_click = None
 
     while time.monotonic() < deadline:
         frame = _take_frame()
@@ -512,60 +503,81 @@ def _wait_and_enter_game(
             continue
         last_frame = frame
 
-        # 登录弹窗会遮住真正的“进入游戏”，但 OCR 仍可能识别到背景文字。
-        # 所以必须先处理登录按钮，当前帧不再执行“进入游戏”OCR 点击。
-        login_score, login_rect = _match(frame, "login")
-        if login_rect is not None:
-            print(
-                f"进入游戏前再次识别到登录按钮，匹配分数 {login_score:.3f}，"
-                "重新点击登录"
-            )
-            _click_region(login_rect, "登录")
-            enter_game_seen = False
+        selection_open = _match(frame, "region_selection")[1] is not None
+        if not selection_open and _handle_login_prompt(frame, system_name):
+            last_enter_game_click = None
             enter_game_absent_frames = 0
-            time.sleep(LOGIN_ACTION_DELAY_SECONDS)
             continue
 
-        # 如果系统按钮仍在，说明上一次系统选择点击尚未生效。
-        system_score, system_rect = _match(frame, system_name)
-        if system_rect is not None:
-            print(
-                f"进入游戏前仍识别到{system_label}系统，"
-                f"匹配分数 {system_score:.3f}，重新点击"
-            )
-            _click_region(system_rect, f"{system_label} 系统")
-            enter_game_seen = False
-            enter_game_absent_frames = 0
-            time.sleep(LOGIN_ACTION_DELAY_SECONDS)
-            continue
+        if not selection_open:
+            enter_confidence, last_texts = _recognize_enter_game(frame)
+            if enter_confidence is None:
+                if last_enter_game_click is not None:
+                    enter_game_absent_frames += 1
+                    if enter_game_absent_frames >= ENTER_GAME_DISAPPEAR_CONFIRM_FRAMES:
+                        print("进入游戏文字已连续两帧消失，点击已生效")
+                        return True
+                continue
 
-        enter_confidence, last_texts = _recognize_enter_game(frame)
-        if enter_confidence is not None:
-            LOGGER.match(
-                "进入游戏",
-                f"OCR结果:{last_texts}",
-                enter_confidence,
-                OCR_MIN_CONFIDENCE,
-                ENTER_GAME_CLICK_REGION,
-                search_region=ENTER_GAME_TEXT_REGION,
-            )
-            enter_game_seen = True
             enter_game_absent_frames = 0
-            now = time.monotonic()
-            if now - last_enter_game_click >= ENTER_GAME_RETRY_SECONDS:
+            if (last_enter_game_click is not None
+                    and time.monotonic() - last_enter_game_click < ENTER_GAME_RETRY_SECONDS):
+                continue
+            if _recognize_current_region(frame)[0] == target_region:
+                LOGGER.match(
+                    "进入游戏",
+                    f"OCR结果:{last_texts}",
+                    enter_confidence,
+                    OCR_MIN_CONFIDENCE,
+                    ENTER_GAME_CLICK_REGION,
+                    search_region=ENTER_GAME_TEXT_REGION,
+                )
                 print("识别到进入游戏，在文字内部随机点击")
                 _click_region(ENTER_GAME_CLICK_REGION, "进入游戏")
-                last_enter_game_click = now
+                last_enter_game_click = time.monotonic()
                 time.sleep(LOGIN_ACTION_DELAY_SECONDS)
-            continue
-        if enter_game_seen:
-            enter_game_absent_frames += 1
-            if enter_game_absent_frames >= ENTER_GAME_DISAPPEAR_CONFIRM_FRAMES:
-                print("进入游戏文字已连续两帧消失，点击已生效")
-                return True
+                continue
+
+        LOGGER.set_stage("确认区服")
+        if not _ensure_region(system_name, target_region, deadline - time.monotonic()):
+            return False
+        LOGGER.set_stage("进入游戏")
+        last_enter_game_click = None
+        enter_game_absent_frames = 0
 
     print(f"[ERROR] {timeout:.0f} 秒内未识别到进入游戏，最后 OCR 结果: {last_texts}")
     _report_timeout("wait_enter_game", last_frame)
+    return False
+
+
+def _wait_for_courtyard(timeout: float = LOGIN_STEP_WAIT_SECONDS) -> bool:
+    """用同一帧优先关闭登录弹窗，再确认庭院可用。"""
+    deadline = time.monotonic() + timeout
+    last_frame = None
+    courtyard_seen = False
+    while time.monotonic() < deadline:
+        frame = _take_frame()
+        if frame is None:
+            courtyard_seen = False
+            continue
+        last_frame = frame
+
+        popup_matches = (_match(frame, name) for name in LOGIN_POPUP_CLOSE_TEMPLATES)
+        close = max((match for match in popup_matches if match[1] is not None), default=None)
+        if close is not None:
+            score, rect = close
+            _click_region(rect, f"关闭登录弹窗（匹配分数 {score:.3f}）")
+            courtyard_seen = False
+            time.sleep(LOGIN_ACTION_DELAY_SECONDS)
+        elif _match(frame, "main")[1] is None:
+            courtyard_seen = False
+        elif courtyard_seen:
+            return True
+        else:
+            courtyard_seen = True
+
+    print(f"[ERROR] 进入游戏后等待庭院超过 {timeout:.0f} 秒")
+    _report_timeout("wait_courtyard", last_frame)
     return False
 
 
@@ -606,14 +618,17 @@ def run(system: str = "IOS", region: str = "same") -> bool:
         LOGIN_STEP_WAIT_SECONDS,
     ):
         return False
-    # 4. 点击进入游戏并确认按钮消失；庭院就绪由后续流程确认。
+    # 4. 点击进入游戏，处理登录后的弹窗并确认庭院就绪。
     LOGGER.set_stage("进入游戏")
-    if not _wait_and_enter_game(template_name, LOGIN_STEP_WAIT_SECONDS):
+    if not _wait_and_enter_game(template_name, LOGIN_STEP_WAIT_SECONDS, target_region=normalized_region):
+        return False
+    LOGGER.set_stage("等待庭院")
+    if not _wait_for_courtyard():
         return False
 
     print(
         f"当前账号的 {normalized_system} 系统 / "
-        f"{REGION_NAMES[normalized_region]}已点击进入游戏"
+        f"{REGION_NAMES[normalized_region]}已进入庭院"
     )
     return True
 

@@ -85,7 +85,7 @@ class TaskTimeoutTests(unittest.TestCase):
                     clock = [0.0]
                     stack.enter_context(patch.object(module.time, "monotonic", side_effect=lambda: clock[0]))
 
-                    def find(*args):
+                    def find(*args, **kwargs):
                         clock[0] = budget + 1.0 if expired else budget - 0.2
                         if module is mail:
                             return object(), args[0][0], RECT, 0.95

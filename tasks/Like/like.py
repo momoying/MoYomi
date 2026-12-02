@@ -311,9 +311,9 @@ def _switch_category(target: str) -> bool:
     return False
 
 
-def _like_cross_region_friends() -> bool:
-    """按列表顺序选择并点赞两位跨区好友。"""
-    for index, click_region in enumerate(CROSS_REGION_FRIEND_CLICK_REGIONS, start=1):
+def _like_cross_region_friends(friend_count: int) -> bool:
+    """按列表顺序选择并点赞指定人数的跨区好友。"""
+    for index, click_region in enumerate(CROSS_REGION_FRIEND_CLICK_REGIONS[:friend_count], start=1):
         label = f"选择第 {index} 位跨区好友"
         _click_region(click_region, label)
         print(f"已点击第 {index} 位跨区好友")
@@ -433,11 +433,11 @@ def _wait_for_main(timeout: float = MAIN_WAIT_SECONDS) -> bool:
 
 
 def run(cross_region_only: bool = False) -> bool:
-    """进入好友页 → 确定类别顺序 → 分栏点赞并确认 → 返回庭院。"""
+    """分栏点赞并返回庭院，跨区区服入口沿用 cross_region_only 参数。"""
     LOGGER.set_stage("进入好友页")
     utils.connect_to_mumu()
-    mode_label = "仅跨区好友" if cross_region_only else "普通与跨区好友"
-    print(f"开始好友点赞任务（{mode_label}），截图间隔 0.5 秒")
+    cross_region_count = 1 if cross_region_only else len(CROSS_REGION_FRIEND_CLICK_REGIONS)
+    print(f"开始好友点赞任务（同区好友 1 位，跨区好友 {cross_region_count} 位），截图间隔 0.5 秒")
 
     # 1. 展开庭院菜单并进入好友页面。
     if not _ensure_friend_menu_expanded():
@@ -445,26 +445,19 @@ def run(cross_region_only: bool = False) -> bool:
     if not _wait_and_click("friend", "好友", MAIN_WAIT_SECONDS):
         return False
 
-    # 2. 普通模式先处理当前展开栏；跨区模式仅处理跨区好友。
+    # 2. 先处理当前展开的好友栏，再切换到另一栏。
     first_category = _wait_for_active_category()
     if first_category is None:
         return False
-    if cross_region_only:
-        categories = ("cross_region",)
-    else:
-        second_category = "cross_region" if first_category == "friend" else "friend"
-        categories = (first_category, second_category)
+    second_category = "cross_region" if first_category == "friend" else "friend"
 
     # 3. 必要时切换类别，等待已点赞标志确认成功后才处理下一栏。
-    for index, category in enumerate(categories):
+    for category in (first_category, second_category):
         LOGGER.set_stage("跨区好友点赞" if category == "cross_region" else "普通好友点赞")
-        if index == 0 and category != first_category:
-            if not _switch_category(category):
-                return False
-        if index > 0 and not _switch_category(category):
+        if category != first_category and not _switch_category(category):
             return False
         if category == "cross_region":
-            liked = _like_cross_region_friends()
+            liked = _like_cross_region_friends(cross_region_count)
         else:
             liked = _like_current_category(category)
         if not liked:

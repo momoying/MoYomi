@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
+from module.assets import RecoveryAssets, StartupAssets
 from module.base.assets import ClickAsset, ImageAsset, TaskAssets
 
 
@@ -47,11 +49,25 @@ class SignAssets(TaskAssets):
         name='region_selection',
     )
 
+    ACTIVITY_CLOSE_REGION = ((900, 0), (1280, 220))
+
+    # 活动页右上角粉色关闭按钮
+    I_CLOSE_PINK = replace(RecoveryAssets.I_CLOSE_PINK, region=ACTIVITY_CLOSE_REGION)
+
+    # 活动页右上角红色关闭按钮
+    I_CLOSE_RED = replace(RecoveryAssets.I_CLOSE_RED, region=ACTIVITY_CLOSE_REGION)
+
+    # 签到弹窗关闭按钮
+    I_SIGN_IN_CLOSE = StartupAssets.I_SIGN_IN_CLOSE
+
+    # 庭院探索灯笼
+    I_MAIN = StartupAssets.I_MAIN
+
     # 进入游戏文字点击区域
     C_ENTER_GAME_CLICK = ClickAsset(area=(555, 570, 725, 625), name='enter_game_click_region')
 
     # 区服切换点击区域
-    C_REGION_SWITCH_CLICK = ClickAsset(area=(720, 510, 815, 540), name='region_switch_click_region')
+    C_REGION_SWITCH_CLICK = ClickAsset(area=(728, 510, 781, 540), name='region_switch_click_region')
 
     # 左侧区服卡片点击区域
     C_REGION_CARD_CLICK_REGIONS_LEFT = ClickAsset(area=(420, 130, 730, 250), name='region_card_click_regions_left')
@@ -59,13 +75,24 @@ class SignAssets(TaskAssets):
     # 右侧区服卡片点击区域
     C_REGION_CARD_CLICK_REGIONS_RIGHT = ClickAsset(area=(755, 130, 1065, 250), name='region_card_click_regions_right')
 
+    # 左下区服卡片点击区域
+    C_REGION_CARD_CLICK_REGIONS_BOTTOM_LEFT = ClickAsset(
+        area=(420, 254, 730, 374), name='region_card_click_regions_bottom_left',
+    )
+    # 右下区服卡片点击区域
+    C_REGION_CARD_CLICK_REGIONS_BOTTOM_RIGHT = ClickAsset(
+        area=(755, 254, 1065, 374), name='region_card_click_regions_bottom_right',
+    )
+
     ENTER_GAME_CLICK_REGION = C_ENTER_GAME_CLICK.area
 
     REGION_SWITCH_CLICK_REGION = C_REGION_SWITCH_CLICK.area
 
     REGION_CARD_CLICK_REGIONS = {
-        'left': C_REGION_CARD_CLICK_REGIONS_LEFT.area,
-        'right': C_REGION_CARD_CLICK_REGIONS_RIGHT.area,
+        'top_left': C_REGION_CARD_CLICK_REGIONS_LEFT.area,
+        'top_right': C_REGION_CARD_CLICK_REGIONS_RIGHT.area,
+        'bottom_left': C_REGION_CARD_CLICK_REGIONS_BOTTOM_LEFT.area,
+        'bottom_right': C_REGION_CARD_CLICK_REGIONS_BOTTOM_RIGHT.area,
     }
 
     ENTER_GAME_TEXT_REGION = (500, 540, 780, 640)
@@ -73,9 +100,11 @@ class SignAssets(TaskAssets):
     SERVER_TEXT_REGION = (520, 490, 715, 550)
 
     REGION_CARD_NAME_OCR_REGIONS = {
-            "left": (515, 140, 660, 176),
-            "right": (845, 140, 990, 176),
-        }
+        'top_left': (515, 140, 660, 176),
+        'top_right': (845, 140, 990, 176),
+        'bottom_left': (515, 264, 660, 300),
+        'bottom_right': (845, 264, 990, 300),
+    }
 
     MATCH_THRESHOLD = 0.80
 

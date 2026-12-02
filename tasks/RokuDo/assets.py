@@ -41,32 +41,19 @@ IMAGES = {
     "elite_round": image("elite_round", ((540, 13), (760, 60)), .84),
     "elite_first": image("elite_first", ((622, 18), (663, 56)), .86),
     "combat_reward": image("combat_reward", ((480, 105), (805, 230)), .88),
+    "blessing_prompt": image("blessing_prompt", ((461, 234), (783, 316)), .88),
+    "use_blessing": image("use_blessing", ((649, 402), (806, 485)), .90),
     "final_reward": image("final_reward", ((470, 100), (820, 250)), .88),
     "results": image("results", ((509, 646), (731, 712)), .82),
 }
 
-# 从完整标志裁出岛名，文字模板同时用于识别和约束点击范围。
+# 每种岛名共用一张文字模板，按画面中的位置和大小匹配。
 NODES = {
-    "神秘": tuple(image(name, ISLANDS, .82) for name in ("mystery_left", "mystery_right", "mystery_center")),
-    "宁息": (image("shop_node", ISLANDS, .82),),
-    "鏖战": tuple(image(name, ISLANDS, .82) for name in (
-        "normal_center", "normal_right", "normal_small", "normal_center_wide",
-    )),
-    "混沌": (image("chaos_node", ISLANDS, .82),),
-    "淬炼之域": (image("hub_node", ISLANDS, .83),),
-}
-
-ISLAND_TEXT = {
-    "mystery_left": (29, 34, 62, 93),
-    "mystery_right": (49, 34, 82, 93),
-    "mystery_center": (35, 33, 67, 92),
-    "shop_node": (14, 28, 47, 91),
-    "normal_center": (41, 103, 76, 167),
-    "normal_right": (34, 96, 69, 159),
-    "normal_small": (27, 82, 65, 145),
-    "normal_center_wide": (33, 104, 73, 166),
-    "chaos_node": (71, 42, 104, 101),
-    "hub_node": (86, 32, 119, 156),
+    "神秘": image("mystery_node", ISLANDS, .72),
+    "宁息": image("shop_node", ISLANDS, .72),
+    "鏖战": image("normal_node", ISLANDS, .72),
+    "混沌": image("chaos_node", ISLANDS, .72),
+    "淬炼之域": image("hub_node", ISLANDS, .72),
 }
 
 TEMPLATE_LABELS = {
@@ -94,16 +81,12 @@ TEMPLATE_LABELS = {
     "elite_round": "精英奖励轮次",
     "elite_first": "精英第一轮奖励",
     "combat_reward": "获得战斗奖励",
+    "use_blessing": "使用万相赐福",
     "final_reward": "获得最终奖励",
     "results": "通关结算",
-    "mystery_left": "神秘岛",
-    "mystery_right": "神秘岛",
-    "mystery_center": "神秘岛",
+    "mystery_node": "神秘岛",
     "shop_node": "宁息岛",
-    "normal_center": "鏖战岛",
-    "normal_right": "鏖战岛",
-    "normal_small": "鏖战岛",
-    "normal_center_wide": "鏖战岛",
+    "normal_node": "鏖战岛",
     "chaos_node": "混沌岛",
     "hub_node": "淬炼之域",
 }

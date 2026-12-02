@@ -3,13 +3,35 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from module.assets import StartupAssets
-from module.task_execution import run_task_call
+from module.task_execution import record_frame, run_task_call
 from tasks.RokuDo import rokudo
 from ui_app.pages.settings import SettingsPageMixin
 from ui_app.pages.tools import ToolsPageMixin
+
+
+def place_template(frame, asset, x, y, scale=1, brightness=0):
+    marker = rokudo.automation._load_template(asset.path)
+    if scale != 1:
+        marker = cv2.resize(marker, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+    height, width = marker.shape[:2]
+    padding = 0
+    if brightness:
+        padding = 8
+        marker = cv2.copyMakeBorder(marker, padding, padding, padding, padding, cv2.BORDER_REPLICATE)
+        marker = cv2.convertScaleAbs(marker, alpha=.8, beta=brightness)
+    frame[y - padding:y + height + padding, x - padding:x + width + padding] = marker
+    return x, y, x + width, y + height
+
+
+def island_map():
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    place_template(frame, rokudo.IMAGES["map_title"], 98, 26)
+    place_template(frame, rokudo.IMAGES["map_summon_silver"], 1141, 589)
+    return frame
 
 
 class RokuDoTests(TestCase):
@@ -136,26 +158,57 @@ class RokuDoTests(TestCase):
                     self.assertTrue(rokudo.run(3, timing_callback=timing))
                 self.assertEqual([call.args for call in timing.call_args_list], expected_timings)
 
-    def test_scaled_high_priority_island_clicks_only_matched_text(self):
-        def place(frame, asset, x, y, scale=1, core=None):
-            color, _ = rokudo._island_template(asset.path, scale, core)
-            height, width = color.shape[:2]
-            frame[y:y + height, x:x + width] = color
-            return x, y, x + width, y + height
+    def test_boss_uses_blessing_before_opening_final_reward(self):
+        def screen(*names):
+            frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+            for name in names:
+                asset = rokudo.IMAGES[name]
+                marker = rokudo.automation._load_template(asset.path)
+                height, width = marker.shape[:2]
+                left, top = asset.region[0]
+                frame[top:top + height, left:left + width] = marker
+            return frame
 
-        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-        place(frame, rokudo.IMAGES["map_title"], 98, 26)
-        place(frame, rokudo.IMAGES["map_summon_silver"], 1141, 589)
+        popup = screen("blessing_prompt", "use_blessing")
+        self.assertEqual(rokudo._recognize(popup, rokudo.ENTRY_PAGES)[0], "blessing")
+        self.assertIsNone(rokudo._recognize(screen("use_blessing"), ("blessing",)))
+        boss = screen("boss_title", "challenge")
+        frames = iter(zip((0, .5, .7, .9, 1.1, 1.3),
+                          (boss, boss, popup, screen("final_reward"), screen("results"),
+                           screen("map_title", "start"))))
+        now = 0.0
+
+        def capture():
+            nonlocal now
+            now, frame = next(frames)
+            return frame
+
+        on_click = Mock()
+        with (
+            patch.object(rokudo.automation, "connect_to_mumu", return_value=True),
+            patch.object(rokudo.DEVICE, "screenshot", side_effect=capture),
+            patch.object(rokudo.DEVICE, "click", return_value=True),
+            patch.object(rokudo.time, "monotonic", side_effect=lambda: now),
+            patch.object(rokudo, "_wait"),
+        ):
+            self.assertTrue(rokudo.run(1, click_callback=on_click))
+
+        self.assertEqual([call.args[0] for call in on_click.call_args_list],
+                         ["challenge", "challenge", "use_blessing", "final_reward", "results"])
+        x, y = on_click.call_args_list[2].args[1]
+        left, top, right, bottom = rokudo._find(popup, "use_blessing")
+        self.assertTrue(left <= x < right and top <= y < bottom)
+
+    def test_scaled_high_priority_island_clicks_only_matched_text(self):
+        frame = island_map()
         positions = ((80, 164), (621, 328), (1160, 295))
         for target in positions:
             snapshot = frame.copy()
             for x, y in positions:
                 if (x, y) == target:
-                    sign = place(
-                        snapshot, rokudo.NODES["宁息"][0], x, y, .9, rokudo.ISLAND_TEXT["shop_node"],
-                    )
+                    sign = place_template(snapshot, rokudo.NODES["宁息"], x, y, .9)
                 else:
-                    place(snapshot, rokudo.NODES["鏖战"][0], x, y)
+                    place_template(snapshot, rokudo.NODES["鏖战"], x, y)
             match = rokudo._recognize(snapshot, rokudo.ROUTE_PAGES)
             self.assertEqual(match, ("map", "宁息", (sign,), "shop_node"))
             with patch.object(rokudo.DEVICE, "click", return_value=True) as click:
@@ -164,38 +217,22 @@ class RokuDoTests(TestCase):
             left, top, right, bottom = sign
             self.assertTrue(left <= x < right and top <= y < bottom)
 
-    def test_mystery_island_survives_background_and_flame_changes(self):
-        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-        for name, x, y in (("map_title", 98, 26), ("map_summon_silver", 1141, 589)):
-            marker, _ = rokudo._island_template(rokudo.IMAGES[name].path, 1)
-            height, width = marker.shape[:2]
-            frame[y:y + height, x:x + width] = marker
-        asset = next(asset for asset in rokudo.NODES["神秘"] if asset.name == "mystery_center")
-        core = rokudo.ISLAND_TEXT[asset.name]
-        marker, _ = rokudo._island_template(asset.path, 1, core)
-        height, width = marker.shape[:2]
-        frame[373:373 + height, 643:643 + width] = marker
-
-        page, node, (area,), _ = rokudo._recognize(frame, rokudo.ROUTE_PAGES)
-
-        self.assertEqual((page, node), ("map", "神秘"))
-        self.assertEqual(area, (643, 373, 643 + width, 373 + height))
+    def test_each_island_uses_its_text_at_different_positions_and_scales(self):
+        frame = island_map()
+        self.assertIsNone(rokudo._map_node(frame))
+        for node, asset in rokudo.NODES.items():
+            for x, y, scale in ((122, 331, 1.1), (613, 196, .65), (1081, 403, 1)):
+                with self.subTest(node=node, scale=scale):
+                    snapshot = frame.copy()
+                    sign = place_template(snapshot, asset, x, y, scale, brightness=37)
+                    self.assertEqual(rokudo._map_node(snapshot), (node, sign, asset.name))
 
     def test_moving_island_uses_latest_text_box_before_clicking(self):
-        def place(frame, path, x, y, scale=1, core=None):
-            marker, _ = rokudo._island_template(path, scale, core)
-            height, width = marker.shape[:2]
-            frame[y:y + height, x:x + width] = marker
-            return x, y, x + width, y + height
-
-        map_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-        place(map_frame, rokudo.IMAGES["map_title"].path, 98, 26)
-        place(map_frame, rokudo.IMAGES["map_summon_silver"].path, 1141, 589)
-        asset = next(asset for asset in rokudo.NODES["神秘"] if asset.name == "mystery_center")
+        map_frame = island_map()
+        asset = rokudo.NODES["神秘"]
         first, latest = map_frame.copy(), map_frame.copy()
-        label = rokudo.ISLAND_TEXT[asset.name]
-        place(first, asset.path, 622, 170, .65, label)
-        left, top, right, bottom = place(latest, asset.path, 780, 240, .75, label)
+        place_template(first, asset, 622, 170, .65)
+        left, top, right, bottom = place_template(latest, asset, 780, 240, .75)
         first_match = rokudo._recognize(first, rokudo.ROUTE_PAGES)
         self.assertIsNotNone(first_match)
         self.assertEqual(first_match[1], "神秘")
@@ -219,9 +256,9 @@ class RokuDoTests(TestCase):
     def test_map_tap_retries_at_fresh_island_coordinates(self):
         frame = Mock()
         frame.shape = (720, 1280, 3)
-        selected = ("map", "神秘", ((357, 454, 420, 533),), "mystery_left")
-        shifted = (("神秘", (357, 413, 420, 492), "mystery_left"),
-                   ("神秘", (357, 418, 420, 497), "mystery_left"))
+        selected = ("map", "神秘", ((357, 454, 420, 533),), "mystery_node")
+        shifted = (("神秘", (357, 413, 420, 492), "mystery_node"),
+                   ("神秘", (357, 418, 420, 497), "mystery_node"))
         arrived = ("mystery", None, rokudo.FIXED_CLICK_AREAS["mystery"], "mystery_title")
         expected = rokudo.NODE_PAGES["神秘"]
 
@@ -254,6 +291,7 @@ class RokuDoTests(TestCase):
 
         popup = reward_frame("final_reward")
         results = reward_frame("results")
+        loading = np.zeros_like(popup)
         previous = rokudo._recognize(popup, ("final_reward",))
         expected = ("results",)
         left, top, right, bottom = previous[2][-1]
@@ -261,13 +299,15 @@ class RokuDoTests(TestCase):
         for next_frame in (results, popup):
             with self.subTest(switched=next_frame is results):
                 now = 0.0
-                frames = iter(zip((.49, .5, .99, 1.0, 1.5), [popup] * 4 + [next_frame]))
+                frames = iter(zip((.49, .5, 1, 1.5, 3.5, 3.75, 4, 7, 8),
+                                  (popup, popup, popup, popup, loading, popup, popup, next_frame, next_frame)))
                 tap_times = []
                 on_click = Mock()
 
                 def capture():
                     nonlocal now
                     now, frame = next(frames)
+                    record_frame(frame)
                     return frame
 
                 def tap(*_point, **_options):
@@ -281,17 +321,18 @@ class RokuDoTests(TestCase):
                     patch.object(rokudo.DEVICE, "click", side_effect=tap) as click,
                 ):
                     result, report = run_task_call(
-                        rokudo._wait_for_page, expected, 30, None, previous=previous, click_callback=on_click,
+                        rokudo._wait_for_page, expected, 8, None, previous=previous, click_callback=on_click,
                     )
                 self.assertEqual(result, rokudo._recognize(next_frame, expected))
-                self.assertEqual(tap_times, [.5, 1.0])
+                self.assertEqual(tap_times, [.5, 1.5, 4])
                 points = [call.args for call in click.call_args_list]
-                self.assertNotEqual(*points)
+                self.assertEqual(len(set(points)), 3)
                 self.assertTrue(all(left < x < right and top < y < bottom for x, y in points))
                 self.assertEqual([call.args for call in on_click.call_args_list],
                                  [("final_reward", point) for point in points])
                 if next_frame is popup:
-                    self.assertIn("获得最终奖励」补点 2 次后仍未切换界面", report.reason)
+                    self.assertIn("点击「获得最终奖励」后，等待下一界面超时（已补点 3 次）", report.reason)
                     np.testing.assert_array_equal(report.frame, popup)
                 else:
+                    self.assertEqual(now, 7)
                     self.assertIsNone(report.reason)

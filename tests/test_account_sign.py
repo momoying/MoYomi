@@ -2,11 +2,12 @@
 
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import cv2
 import numpy as np
 
+from module.task_execution import run_task_call
 from tasks.Account import sign
 
 
@@ -112,10 +113,20 @@ class AccountSignTests(unittest.TestCase):
                 self.assertEqual(confidence, expected)
                 self.assertEqual(raw_texts, [text for text, _ in texts])
 
+    def test_region_ocr_matches_complete_configured_names_without_character_aliases(self):
+        with patch.dict(sign.REGION_NAMES, {"same": "狐之宴", "cross": "砂狐乐园"}):
+            self.assertIsNone(sign.normalize_region("沙狐乐园"))
+            self.assertEqual(sign._match_region_name([(" 狐\t之 宴 ", 0.99)]), ("same", 0.99))
+            self.assertEqual(sign._match_region_name([("砂狐乐园", 0.99)]), ("cross", 0.99))
+            for name, confidence in (("新狐之宴", 0.99), ("沙狐乐园", 0.99), ("狐之宴", 0.59)):
+                with self.subTest(name=name, confidence=confidence):
+                    self.assertIsNone(sign._match_region_name([(name, confidence)]))
+
     def test_enter_game_click_waits_for_two_absent_frames(self):
         with ExitStack() as stack:
             stack.enter_context(patch.object(sign, "_take_frame", return_value=object()))
             stack.enter_context(patch.object(sign, "_match", return_value=(0.2, None)))
+            stack.enter_context(patch.object(sign, "_recognize_current_region", return_value=("same", ["狐之宴"])))
             ocr = stack.enter_context(patch.object(
                 sign, "_ocr_texts_in_region", side_effect=[[("进入游戏", 0.99)], [], []],
             ))
@@ -123,7 +134,7 @@ class AccountSignTests(unittest.TestCase):
             stack.enter_context(patch.object(sign.time, "sleep"))
             stack.enter_context(patch.object(sign.LOGGER, "match"))
             stack.enter_context(patch.object(sign, "print"))
-            self.assertTrue(sign._wait_and_enter_game("ios", 5.0))
+            self.assertTrue(sign._wait_and_enter_game("ios", 5.0, target_region="same"))
             click.assert_called_once_with(sign.ENTER_GAME_CLICK_REGION, "进入游戏")
             self.assertEqual(ocr.call_count, 3)
 
@@ -135,8 +146,82 @@ class AccountSignTests(unittest.TestCase):
             stack.enter_context(patch.object(sign.time, "monotonic", side_effect=[0, 0, 6]))
             stack.enter_context(patch.object(sign, "_report_timeout"))
             log = stack.enter_context(patch.object(sign, "print"))
-            self.assertFalse(sign._wait_and_enter_game("ios", 5.0))
+            self.assertFalse(sign._wait_and_enter_game("ios", 5.0, target_region="same"))
             self.assertIn("游戈", log.call_args.args[0])
+
+    def test_enter_game_rechecks_region_and_ignores_text_behind_the_selector(self):
+        for rejected in ("region_changed", "selector"):
+            with self.subTest(frame=rejected), ExitStack() as stack:
+                stack.enter_context(patch.object(sign, "_take_frame", side_effect=[rejected, "target", "loading", "loading"]))
+                stack.enter_context(patch.object(sign, "_match", side_effect=lambda frame, name: (
+                    (0.99, (500, 40, 670, 84)) if frame == "selector" and name == "region_selection" else (None, None)
+                )))
+                recognize = stack.enter_context(patch.object(sign, "_recognize_enter_game", side_effect=lambda frame: (
+                    (None, []) if frame == "loading" else (0.99, ["进入游戏"])
+                )))
+                stack.enter_context(patch.object(sign, "_recognize_current_region", side_effect=lambda frame: (
+                    ("same", ["狐之宴"]) if frame == "target" else (None, ["陌生区服"])
+                )))
+                reselect = stack.enter_context(patch.object(sign, "_ensure_region", return_value=True))
+                click = stack.enter_context(patch.object(sign, "_click_region"))
+                stack.enter_context(patch.object(sign.time, "sleep"))
+                stack.enter_context(patch.object(sign, "print"))
+
+                self.assertTrue(sign._wait_and_enter_game("ios", 5.0, target_region="same"))
+                click.assert_called_once_with(sign.ENTER_GAME_CLICK_REGION, "进入游戏")
+                reselect.assert_called_once()
+                self.assertEqual(reselect.call_args.args[:2], ("ios", "same"))
+                self.assertLessEqual(reselect.call_args.args[2], 5.0)
+                self.assertNotIn("selector", [call.args[0] for call in recognize.call_args_list])
+
+    def test_login_closes_chained_popups_before_confirming_courtyard(self):
+        red_rect = (1186, 42, 1215, 77)
+        pink_rect = (1183, 35, 1221, 85)
+        sign_in_rect = (890, 75, 972, 130)
+        courtyard = (650, 130, 695, 183)
+        detections = {
+            "activity": {"close_pink": (.85, pink_rect), "close_red": (.95, red_rect), "main": (.9, courtyard)},
+            "sign_in": {"sign_in_close": (.92, sign_in_rect), "main": (.9, courtyard)},
+            "courtyard": {"main": (.9, courtyard)},
+        }
+        frames = ["activity", "courtyard", "sign_in", "courtyard", "courtyard"]
+
+        with (
+            patch.dict(sign.REGION_NAMES, {"same": "测试同区"}),
+            patch.object(sign.utils, "connect_to_mumu"),
+            patch.object(sign, "_wait_and_select_system", return_value=True),
+            patch.object(sign, "_ensure_region", return_value=True),
+            patch.object(sign, "_wait_and_enter_game", return_value=True) as enter,
+            patch.object(sign, "_take_frame", side_effect=frames) as capture,
+            patch.object(sign, "_match", side_effect=lambda frame, name: detections[frame].get(name, (None, None))) as match,
+            patch.object(sign, "_click_region") as click,
+            patch.object(sign.time, "sleep"),
+            patch("builtins.print"),
+        ):
+            result, report = run_task_call(sign.run)
+
+        self.assertTrue(result)
+        self.assertIsNone(report.reason)
+        enter.assert_called_once_with("ios", sign.LOGIN_STEP_WAIT_SECONDS, target_region="same")
+        self.assertEqual(capture.call_count, len(frames))
+        self.assertEqual([entry.args[0] for entry in click.call_args_list], [red_rect, sign_in_rect])
+        self.assertNotIn(call("activity", "main"), match.call_args_list)
+
+    def test_login_courtyard_timeout_preserves_the_last_frame(self):
+        frame = object()
+        with (
+            patch.object(sign, "_take_frame", return_value=frame),
+            patch.object(sign, "_match", return_value=(None, None)),
+            patch.object(sign, "_click_region") as click,
+            patch.object(sign.time, "monotonic", side_effect=[0, 0, 31]),
+            patch("builtins.print"),
+        ):
+            result, report = run_task_call(sign._wait_for_courtyard)
+
+        self.assertFalse(result)
+        self.assertIs(report.frame, frame)
+        self.assertIn("等待庭院", report.reason)
+        click.assert_not_called()
 
 
 if __name__ == "__main__":

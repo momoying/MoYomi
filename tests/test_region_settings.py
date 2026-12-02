@@ -112,13 +112,13 @@ class RegionSettingsTests(unittest.TestCase):
         self.assertIsNone(configured.normalize_region("狐之宴"))
         with (
             patch.object(configured, "_ocr_texts_in_region", side_effect=[
-                [("夏之蝉", 0.99)], [("春之樱", 0.99)], [("夏之蝉", 0.99)],
+                [("夏之蝉", 0.99)], [("春之樱", 0.99)], [("夏之蝉", 0.99)], [], [],
             ]),
             patch.object(configured.LOGGER, "match"),
         ):
             self.assertEqual(configured._recognize_current_region(object())[0], "cross")
             self.assertEqual(configured._recognize_region_cards(object())[0], {
-                "left": "same", "right": "cross",
+                "top_left": "same", "top_right": "cross",
             })
 
 

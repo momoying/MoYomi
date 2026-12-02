@@ -72,7 +72,7 @@ class MailAssets(TaskAssets):
         name='reward',
     )
 
-    # 插画提示取消按钮
+    # 邮件奖励启用提示取消按钮
     I_ILLUSTRATION_CANCEL = ImageAsset(
         file=RES_DIR / "cancel.png",
         region=((0, 0), (1280, 720)),

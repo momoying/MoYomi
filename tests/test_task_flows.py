@@ -4,9 +4,11 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import Mock, call, patch
 
+from module.task_execution import run_task_call
 from tasks.CoopReward import coop_reward as coop
 from tasks.GuildKirin import guild_kirin as kirin
 from tasks.HeartTeam import heart_team as heart
+from tasks.Mail import mail
 
 
 class TaskFlowTests(unittest.TestCase):
@@ -18,6 +20,80 @@ class TaskFlowTests(unittest.TestCase):
             name: stack.enter_context(patch.object(module, name, return_value=result))
             for name, result in results.items()
         }
+
+    def test_mail_cancels_chained_reward_prompts_during_normal_claim(self):
+        unread = (1100, 25, 1150, 80)
+        claim = (90, 595, 170, 662)
+        confirm = (680, 510, 860, 580)
+        reward = (490, 95, 760, 185)
+        close = (1150, 65, 1193, 123)
+        cancel = (460, 489, 624, 546)
+        second_cancel = (472, 500, 636, 557)
+        frames = iter([
+            (0.2, {"claim_all": claim}), (1.0, {"confirm": confirm}),
+            (1.5, {"illustration_cancel": cancel, "reward": reward}),
+            (2.1, {"reward": reward}), (4.2, {"reward": reward}),
+            (4.8, {"illustration_cancel": second_cancel, "close": close}),
+            (5.4, {"close": close}),
+            (6.0, {"illustration_cancel": cancel, "close": close}), (6.6, {"close": close}),
+            (7.2, {"main": (650, 130, 695, 183)}),
+        ])
+        now = 0.0
+
+        def capture():
+            nonlocal now
+            now, frame = next(frames)
+            return frame
+
+        side, area = next(iter(mail.REWARD_BLANK_AREAS.items()))
+        with (
+            patch.object(mail.utils, "connect_to_mumu"),
+            patch.object(mail, "_wait_for_mail_state", return_value=("unread", unread)),
+            patch.object(mail, "_take_frame", side_effect=capture),
+            patch.object(mail, "_match", side_effect=lambda frame, name: (0.98, frame.get(name))),
+            patch.object(mail, "_click_rect") as click,
+            patch.object(mail, "_click_until_disappears", return_value=True) as confirm_click,
+            patch.object(mail.random, "choice", return_value=(side, area)),
+            patch.object(mail.time, "monotonic", side_effect=lambda: now),
+            patch.object(mail.time, "sleep"),
+            patch("builtins.print"),
+        ):
+            complete, report = run_task_call(mail.run)
+
+        self.assertTrue(complete)
+        self.assertIsNone(report.reason)
+        self.assertEqual([entry.args[0] for entry in confirm_click.call_args_list], ["mail_unread", "confirm", "close"])
+        self.assertEqual(click.call_args_list, [
+            call(claim, "一键领取"), call(cancel, "邮件奖励启用/取消"),
+            call(area, f"获得奖励{side}空白区域"), call(second_cancel, "邮件奖励启用/取消"),
+            call(cancel, "邮件奖励启用/取消"),
+        ])
+
+    def test_mail_prompt_alone_does_not_complete_when_mail_is_still_claimable(self):
+        rect = (100, 100, 200, 200)
+        for still_claimable in (False, True):
+            with self.subTest(still_claimable=still_claimable):
+                mailbox = {"close": rect}
+                if still_claimable:
+                    mailbox["claim_all"] = rect
+                frames = iter([(1, {"illustration_cancel": rect}), (2, mailbox), (11, {})])
+                now = 0
+
+                def capture():
+                    nonlocal now
+                    now, frame = next(frames)
+                    return frame
+
+                with (
+                    patch.object(mail, "_take_frame", side_effect=capture),
+                    patch.object(mail, "_match", side_effect=lambda frame, name: (0.98, frame.get(name))),
+                    patch.object(mail, "_click_rect") as click,
+                    patch.object(mail.time, "monotonic", side_effect=lambda: now),
+                    patch.object(mail.time, "sleep"),
+                    patch("builtins.print"),
+                ):
+                    self.assertEqual(mail._finish_claim_reward(), not still_claimable)
+                click.assert_called_once_with(rect, "邮件奖励启用/取消")
 
     def test_member_reserve_warns_at_200_or_more_but_fails_below_200(self):
         warning = Mock()

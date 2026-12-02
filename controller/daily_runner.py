@@ -673,7 +673,7 @@ def _save_task_result(
             if skipped_count:
                 print(f"发现50蓝票，已在所有区服合计跳过 {skipped_count} 项奸商检测")
     elif task_name == "liked" and region == CROSS_REGION:
-        detail = "跨区好友 ×2 已点赞"
+        detail = "同区好友、跨区好友各 1 位已点赞"
     elif task_name == HEART_TEAM_TASK:
         target = cross_region_task_state(system_state, task_name) if region == CROSS_REGION else system_state
         target[HEART_TEAM_TASK]["reserve_warning"] = outcome.warning

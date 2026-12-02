@@ -11,7 +11,7 @@ from module.assets import StartupAssets
 from module.base.device import TaskDevice
 from module.task_execution import TaskCancelled, check_stopped, report_failure, set_stage
 
-from tasks.RokuDo.assets import IMAGES, ISLANDS, ISLAND_TEXT, NODES, TEMPLATE_LABELS
+from tasks.RokuDo.assets import IMAGES, ISLANDS, NODES, TEMPLATE_LABELS
 
 
 DEVICE = TaskDevice(automation)
@@ -20,14 +20,13 @@ MAP_POLL_INTERVAL = .06
 PAGE_TIMEOUT = 15
 BATTLE_TIMEOUT = 60
 ISLAND_RETRY_DELAY = 1.0
-REWARD_RETRY_DELAY = .5
-TRANSITION_RETRY_LIMIT = 2
+TRANSITION_RECHECK_DELAY = .5
+RETRY_POINT_OFFSETS = (0, 1, -1)
 ISLAND_DOWNSAMPLE = 4
-DISTANT_ISLAND_SCALES = (.6, .65, .7, .75, .8, .85)
+ISLAND_SCALES = (1, .95, 1.05, .9, 1.1, .85, 1.15, .8, 1.2, .75, .7, .65, .6)
 ROUTE_PAGES = ("map", "boss")
 START_PAGES = ("start", "confirm", "lineup", "relic", "initial_buff")
 REWARD_CHOICE_PAGES = ("normal_buff", "elite_buff_first", "elite_buff_second")
-REWARD_PAGES = (*REWARD_CHOICE_PAGES, "combat_reward", "final_reward", "results")
 NODE_PAGES = {
     "神秘": ("mystery",),
     "宁息": ("shop",),
@@ -43,11 +42,12 @@ PAGE_NODES = {
     "elite_buff_second": "混沌",
     "combat_reward": "战斗奖励",
     "boss": "首领挑战",
+    "blessing": "首领挑战",
     "final_reward": "首领挑战",
     "results": "首领挑战",
 }
 ENTRY_PAGES = (
-    "final_reward", "results", "combat_reward", *ROUTE_PAGES,
+    "blessing", "final_reward", "results", "combat_reward", *ROUTE_PAGES,
     *(page for pages in NODE_PAGES.values() for page in pages),
     "normal_buff", "elite_buff_first", "elite_buff_second", "resume", *START_PAGES,
 )
@@ -70,7 +70,8 @@ NEXT_PAGES = {
     "elite_buff_first": ("elite_buff_second",),
     "elite_buff_second": ("combat_reward",),
     "combat_reward": ROUTE_PAGES,
-    "boss": ("final_reward",),
+    "boss": ("blessing", "final_reward"),
+    "blessing": ("final_reward",),
     "final_reward": ("results",),
     "results": ("start",),
 }
@@ -106,15 +107,10 @@ def _find(frame, name):
     return match[1] if match is not None else None
 
 
-@cache
-def _island_template(path, scale, core=None):
-    color = automation._load_template(path)
-    if scale != 1:
-        color = cv2.resize(color, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
-    if core is not None:
-        left, top, right, bottom = (round(n * scale) for n in core)
-        color = color[top:bottom, left:right]
-    return color, _shrink_island(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY))
+def _island_strokes(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    # 提取较亮的笔画，削弱岛屿底图和光效带来的亮度变化。
+    return cv2.subtract(gray, cv2.GaussianBlur(gray, (0, 0), 2))
 
 
 def _shrink_island(gray):
@@ -122,44 +118,38 @@ def _shrink_island(gray):
     return cv2.resize(gray, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_AREA)
 
 
-def _match_island(frame, gray, region, asset, scale):
-    label = ISLAND_TEXT[asset.name]
-    color, template = _island_template(asset.path, scale, label)
-    if gray.shape[0] < template.shape[0] or gray.shape[1] < template.shape[1]:
-        return None
-    height, width = color.shape[:2]
-    response = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
-    (left, top), (right, bottom) = region
-    threshold = .88 if scale < .9 else asset.threshold
+@cache
+def _island_template(path, scale):
+    text = automation._load_template(path)
+    if scale != 1:
+        text = cv2.resize(text, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+    strokes = _island_strokes(text)
+    return strokes, _shrink_island(strokes)
+
+
+def _match_island(strokes, reduced, asset, scale):
+    match_text, template = _island_template(asset.path, scale)
+    height, width = match_text.shape
+    response = cv2.matchTemplate(reduced, template, cv2.TM_CCOEFF_NORMED)
+    (left, top), _ = ISLANDS
     for _ in range(3):
         _, score, _, (x, y) = cv2.minMaxLoc(response)
-        if score < threshold - .23:
+        if score < asset.threshold - .23:
             break
         # 低分辨率找岛名，原分辨率复核文字框。
-        px, py = left + ISLAND_DOWNSAMPLE * x, top + ISLAND_DOWNSAMPLE * y
+        px, py = ISLAND_DOWNSAMPLE * x, ISLAND_DOWNSAMPLE * y
         margin = ISLAND_DOWNSAMPLE + 2
-        x1, y1 = max(left, px - margin), max(top, py - margin)
-        crop = frame[y1:min(bottom, py + height + margin), x1:min(right, px + width + margin)]
+        x1, y1 = max(0, px - margin), max(0, py - margin)
+        crop = strokes[y1:py + height + margin, x1:px + width + margin]
         if crop.shape[0] >= height and crop.shape[1] >= width:
-            comparison = cv2.matchTemplate(crop, color, cv2.TM_CCOEFF_NORMED)
+            comparison = cv2.matchTemplate(crop, match_text, cv2.TM_CCOEFF_NORMED)
             _, score, _, (dx, dy) = cv2.minMaxLoc(comparison)
-            if score >= threshold:
-                px, py = x1 + dx, y1 + dy
+            if score >= asset.threshold:
+                px, py = left + x1 + dx, top + y1 + dy
                 if px < 1060 or py >= 265:
                     return score, (px, py, px + width, py + height)
         rx, ry = template.shape[1] // 4, template.shape[0] // 4
         response[max(0, y - ry):y + ry + 1, max(0, x - rx):x + rx + 1] = -1
-    return None
-
-
-def _best_island(frame, gray, region, assets, scales):
-    matches = [
-        (*match, asset.name)
-        for asset in assets for scale in scales
-        if (match := _match_island(frame, gray, region, asset, scale))
-    ]
-    if matches:
-        return max(matches, key=lambda item: (round(item[0], 4), -item[1][0]))
     return None
 
 
@@ -174,20 +164,18 @@ def _map_node(frame, previous=None):
         # 补点时岛屿可能已从中央移到两侧，全区域重找同类岛名。
         _, node, _, _ = previous
         nodes = ((node, NODES[node]),)
-    region = ((left, top), (right, bottom))
-    gray = _shrink_island(cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2GRAY))
-    found = []
-    for node, assets in nodes:
-        match = _best_island(frame, gray, region, assets, (1,))
-        found.append((node, assets, match))
-    for node, assets, match in found:
-        if match is None:
-            match = _best_island(frame, gray, region, assets, (.9, 1.1))
-        if match is None:
-            match = _best_island(frame, gray, region, assets, DISTANT_ISLAND_SCALES)
-        if match is not None:
-            _, rect, template = match
-            return node, rect, template
+    strokes = _island_strokes(frame[top:bottom, left:right])
+    reduced = _shrink_island(strokes)
+    for node, asset in nodes:
+        best = None
+        for scale in ISLAND_SCALES:
+            match = _match_island(strokes, reduced, asset, scale)
+            if match is not None and (best is None or match[0] > best[0]):
+                best = match
+                if best[0] >= .95:
+                    break
+        if best is not None:
+            return node, best[1], asset.name
     return None
 
 
@@ -223,6 +211,9 @@ def _recognize(frame, expected):
             title = {"normal_challenge": "normal_title", "elite_challenge": "chaos_title", "boss": "boss_title"}[page]
             template = "challenge"
             rect = _find(frame, template) if _find(frame, title) else None
+        elif page == "blessing":
+            template = "use_blessing"
+            rect = _find(frame, template) if _find(frame, "blessing_prompt") else None
         elif page in REWARD_CHOICE_PAGES:
             template = "combat_buff"
             rect = _find(frame, template)
@@ -267,6 +258,7 @@ def _click_match(match, click_callback, point=None):
 
 def _retry_target(frame, previous, retries):
     page = previous[0]
+    offset = RETRY_POINT_OFFSETS[retries]
     if page == "map":
         island = _map_node(frame, previous)
         if island is None:
@@ -274,21 +266,21 @@ def _retry_target(frame, previous, retries):
         node, area, template = island
         match = (page, node, (area,), template)
         left, top, right, bottom = area
-        point = ((left + right) // 2, (top + bottom) // 2 + retries * ((bottom - top) // 4))
+        point = ((left + right) // 2, (top + bottom) // 2 + offset * ((bottom - top) // 4))
         return match, point
 
     match = _recognize(frame, (page,))
     if match is None:
         return None
-    # 奖励弹窗补点下方空白处，奖励选择只在当前轮的按钮内补点。
+    # 多个可点区域的奖励页，补点统一使用下方空白处。
     left, top, right, bottom = match[2][-1]
-    point = ((left + right) // 2 + retries * ((right - left) // 4), (top + bottom) // 2)
+    point = ((left + right) // 2 + offset * ((right - left) // 4), (top + bottom) // 2)
     return match, point
 
 
 def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callback=None):
     deadline = time.monotonic() + timeout
-    retry_delay = ISLAND_RETRY_DELAY if previous is not None and previous[0] == "map" else REWARD_RETRY_DELAY
+    retry_delay = ISLAND_RETRY_DELAY if previous is not None and previous[0] == "map" else TRANSITION_RECHECK_DELAY
     retry_at = time.monotonic() + retry_delay
     retries = 0
     candidate_node = None
@@ -312,25 +304,25 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
                 if expected == ENTRY_PAGES and _match(frame, StartupAssets.I_MAIN):
                     report_failure("截到的是庭院，请检查所选 MuMu 实例并进入六道之门", frame=frame)
                     return None
-            if match is None and previous is not None and time.monotonic() >= retry_at:
+            if (match is None and previous is not None and retries < len(RETRY_POINT_OFFSETS)
+                    and time.monotonic() >= retry_at):
                 target = _retry_target(frame, previous, retries)
-                if target is not None:
+                if target is None:
+                    retry_at = time.monotonic() + TRANSITION_RECHECK_DELAY
+                else:
                     retry_match, point = target
-                    if retries >= TRANSITION_RETRY_LIMIT:
-                        _, node, _, template = retry_match
-                        label = node or TEMPLATE_LABELS[template]
-                        report_failure(f"「{label}」补点 {retries} 次后仍未切换界面", frame=frame)
-                        return None
                     _wait(0, stop_event)
                     if not _click_match(retry_match, click_callback, point):
                         return None
                     retries += 1
-                    retry_at = time.monotonic() + retry_delay
+                    retry_at = time.monotonic() + retry_delay * 2 ** retries
         else:
             candidate_node = None
         _wait(max(0, next_poll - time.monotonic()), stop_event)
-    if previous is not None and previous[0] in REWARD_PAGES:
-        report_failure(f"点击「{TEMPLATE_LABELS[previous[3]]}」后，等待下一界面超时")
+    if previous is not None:
+        _, node, _, template = previous
+        label = node or TEMPLATE_LABELS[template]
+        report_failure(f"点击「{label}」后，等待下一界面超时（已补点 {retries} 次）")
     else:
         report_failure("等待六道之门界面超时")
     return None
@@ -392,7 +384,7 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None)
             elif page == "lineup" and opened_from_entry:
                 started_at = time.monotonic()
                 opened_from_entry = False
-            previous = match if page == "map" or page in REWARD_PAGES else None
+            previous = match
             expected = NODE_PAGES[node] if page == "map" else NEXT_PAGES[page]
             timeout = PAGE_TIMEOUT
             if page in ("normal_challenge", "elite_challenge", "boss"):

@@ -68,7 +68,7 @@ class UiLogPumpTests(unittest.IsolatedAsyncioTestCase):
         dashboard.tool_log_sequence = 0
         dashboard.tool_log_view = SimpleNamespace(controls=[])
         dashboard.rokudo_log_view = SimpleNamespace(controls=[])
-        dashboard.ui_queue.put(("rokudo_click", ("normal_small", (1040, 361))))
+        dashboard.ui_queue.put(("rokudo_click", ("normal_node", (1040, 361))))
 
         await self._run_pump_briefly(dashboard)
 

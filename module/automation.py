@@ -87,7 +87,7 @@ def _suppress_native_output_unlocked():
 def load_config():
     config_data = {
         "adb_path": r"D:\Program Files\Netease\MuMu\nx_main\adb.exe",
-        "adb_port": "127.0.0.1:16416",  # 16384 16416
+        "adb_port": "127.0.0.1:16384",  # 16384 16416
         "screenshot_speed": 0.5,
 
         # MuMu 快速截图配置

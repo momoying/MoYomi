@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import main as controller
 from module import notifications
@@ -155,6 +155,7 @@ class StateMigrationTests(unittest.TestCase):
         raw = _raw_v4_state(account_count=1)
         sign_ins: list[tuple[str, str]] = []
         like_modes: list[bool] = []
+        events: list[dict] = []
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "account_status.json"
@@ -192,6 +193,7 @@ class StateMigrationTests(unittest.TestCase):
                 status_path=path,
                 services=services,
                 now_provider=lambda: NOW,
+                event_callback=events.append,
             )
             saved, _ = controller.load_state(path)
 
@@ -200,6 +202,9 @@ class StateMigrationTests(unittest.TestCase):
         self.assertEqual(like_modes, [True])
         saved_system = saved["accounts"]["account-0"]["systems"]["IOS"]
         self.assertIsNotNone(saved_system["liked"]["跨区"])
+        [like_event] = [event for event in events if event["type"] == "task_completed" and event["task"] == "liked"]
+        self.assertEqual(like_event["region"], controller.CROSS_REGION)
+        self.assertEqual(like_event["detail"], "同区好友、跨区好友各 1 位已点赞")
         self.assertEqual(
             controller.task_record_result(
                 saved_system,
@@ -307,23 +312,18 @@ class BountySummaryTests(unittest.TestCase):
 
 class RegionLoginTests(unittest.TestCase):
     def setUp(self):
-        names = patch.dict(Sign.REGION_NAMES, {"same": "狐之宴", "cross": "砂狐乐园"})
-        aliases = patch.dict(Sign.REGION_OCR_ALIASES, {
-            "same": ("狐之宴",), "cross": ("砂狐乐园", "沙狐乐园"),
-        })
+        names = patch.dict(Sign.REGION_NAMES, {"same": "狐之宴", "cross": "浮梦之境"})
         names.start()
-        aliases.start()
         self.addCleanup(names.stop)
-        self.addCleanup(aliases.stop)
 
     def test_region_card_ocr_uses_name_only_crops(self) -> None:
         seen_regions = []
 
-        def fake_ocr(_frame, region):
-            seen_regions.append(region)
-            if region == Sign.REGION_CARD_NAME_OCR_REGIONS["left"]:
-                return [("砂狐乐园", 0.99)]
-            return [("狐之宴", 0.98)]
+        texts = [[("浮梦之境", 0.99)], [("狐之宴", 0.98)], [("旧区服名", 0.99)], []]
+
+        def fake_ocr(_frame, box):
+            seen_regions.append(box)
+            return texts[len(seen_regions) - 1]
 
         with (
             patch.object(Sign, "_ocr_texts_in_region", side_effect=fake_ocr),
@@ -331,9 +331,11 @@ class RegionLoginTests(unittest.TestCase):
         ):
             card_regions, card_texts = Sign._recognize_region_cards(object())
 
-        self.assertEqual(card_regions, {"left": "cross", "right": "same"})
-        self.assertEqual(card_texts["left"], ["砂狐乐园"])
-        self.assertEqual(card_texts["right"], ["狐之宴"])
+        self.assertEqual(card_regions, {"top_left": "cross", "top_right": "same"})
+        self.assertEqual(card_texts, {
+            "top_left": ["浮梦之境"], "top_right": ["狐之宴"],
+            "bottom_left": ["旧区服名"], "bottom_right": [],
+        })
         self.assertEqual(
             seen_regions,
             list(Sign.REGION_CARD_NAME_OCR_REGIONS.values()),
@@ -341,114 +343,120 @@ class RegionLoginTests(unittest.TestCase):
         for left, top, right, bottom in seen_regions:
             self.assertLessEqual(bottom - top, 36)
             self.assertLessEqual(right - left, 145)
+        self.assertEqual(seen_regions[-1], (845, 264, 990, 300))
 
-    def test_switch_to_same_region_clicks_ocr_selected_right_card(self) -> None:
-        frames = iter(["old-region", "selector", "new-region"])
-        clicks: list[tuple[tuple[int, int, int, int], str]] = []
+    @staticmethod
+    def _match_selector(frame, name):
+        if frame == "selector" and name == "region_selection":
+            return 0.99, (500, 40, 670, 84)
+        return None, None
 
-        def fake_match(frame, name):
-            if frame == "selector" and name == "region_selection":
-                return 0.99, (500, 40, 670, 84)
-            return None, None
+    def test_unknown_region_switches_to_the_ocr_selected_card_in_any_slot(self):
+        for position, region in zip(Sign.REGION_CARD_CLICK_REGIONS, ("same", "cross", "same", "cross")):
+            with self.subTest(position=position):
+                target = Sign.REGION_NAMES[region]
+                box = Sign.REGION_CARD_NAME_OCR_REGIONS[position]
 
-        def fake_region(frame):
-            if frame == "old-region":
-                return "cross", ["砂狐乐园"]
-            if frame == "new-region":
-                return "same", ["狐之宴"]
-            return None, []
+                def read_text(frame, area):
+                    if frame == "selector":
+                        self.assertIn(area, Sign.REGION_CARD_NAME_OCR_REGIONS.values())
+                        return [(target, 0.99)] if area == box else []
+                    if area == Sign.ENTER_GAME_TEXT_REGION:
+                        return [("进入游戏", 0.99)]
+                    return [("陌生区服" if frame == "old" else target, 0.99)]
 
-        with (
-            patch.object(Sign, "_take_frame", side_effect=lambda: next(frames)),
-            patch.object(Sign, "_match", side_effect=fake_match),
-            patch.object(Sign, "_recognize_current_region", side_effect=fake_region),
-            patch.object(
-                Sign,
-                "_recognize_region_cards",
-                return_value=(
-                    {"left": "cross", "right": "same"},
-                    {"left": ["砂狐乐园"], "right": ["狐之宴"]},
-                ),
-            ),
-            patch.object(
-                Sign,
-                "_click_region",
-                side_effect=lambda rect, label: clicks.append((rect, label)),
-            ),
-            patch.object(Sign.time, "sleep", return_value=None),
-        ):
-            success = Sign._ensure_region("ios", "same", timeout=5.0)
+                with (
+                    patch.object(Sign, "_take_frame", side_effect=["old", "selector", "new"]),
+                    patch.object(Sign, "_match", side_effect=self._match_selector),
+                    patch.object(Sign, "_ocr_texts_in_region", side_effect=read_text),
+                    patch.object(Sign, "_click_region") as click,
+                    patch.object(Sign.time, "sleep"),
+                    patch.object(Sign, "print"),
+                ):
+                    self.assertTrue(Sign._ensure_region("ios", region, timeout=5.0))
+                self.assertEqual(click.call_args_list, [
+                    call(Sign.REGION_SWITCH_CLICK_REGION, "切换区服"),
+                    call(Sign.REGION_CARD_CLICK_REGIONS[position], f"切换到{target}"),
+                ])
 
-        self.assertTrue(success)
-        self.assertEqual(clicks[0][0], Sign.REGION_SWITCH_CLICK_REGION)
-        self.assertEqual(
-            clicks[1][0],
-            Sign.REGION_CARD_CLICK_REGIONS["right"],
-        )
+    def test_region_selection_reopens_if_card_click_leaves_the_wrong_region(self):
+        now = 0.0
+        frames = iter([(0, "old"), (1, "selector"), (2, "old"), (4, "old"), (5, "selector"), (6, "new")])
 
-    def test_switch_to_cross_region_clicks_ocr_selected_left_card(self) -> None:
-        frames = iter(["old-region", "selector", "new-region"])
-        clicks: list[tuple[tuple[int, int, int, int], str]] = []
-
-        def fake_match(frame, name):
-            if frame == "selector" and name == "region_selection":
-                return 0.99, (500, 40, 670, 84)
-            return None, None
-
-        def fake_region(frame):
-            if frame == "old-region":
-                return "same", ["狐之宴"]
-            if frame == "new-region":
-                return "cross", ["砂狐乐园"]
-            return None, []
+        def capture():
+            nonlocal now
+            now, frame = next(frames)
+            return frame
 
         with (
-            patch.object(Sign, "_take_frame", side_effect=lambda: next(frames)),
-            patch.object(Sign, "_match", side_effect=fake_match),
-            patch.object(Sign, "_recognize_current_region", side_effect=fake_region),
-            patch.object(
-                Sign,
-                "_recognize_region_cards",
-                return_value=(
-                    {"left": "cross", "right": "same"},
-                    {"left": ["砂狐乐园"], "right": ["狐之宴"]},
-                ),
-            ),
-            patch.object(
-                Sign,
-                "_click_region",
-                side_effect=lambda rect, label: clicks.append((rect, label)),
-            ),
-            patch.object(Sign.time, "sleep", return_value=None),
+            patch.object(Sign, "_take_frame", side_effect=capture),
+            patch.object(Sign, "_match", side_effect=self._match_selector),
+            patch.object(Sign, "_recognize_enter_game", return_value=(0.99, ["进入游戏"])),
+            patch.object(Sign, "_recognize_current_region", side_effect=lambda frame: (
+                ("same", ["狐之宴"]) if frame == "new" else (None, ["陌生区服"])
+            )),
+            patch.object(Sign, "_recognize_region_cards", return_value=(
+                {"bottom_right": "same"}, {"bottom_right": ["狐之宴"]},
+            )),
+            patch.object(Sign, "_click_region") as click,
+            patch.object(Sign.time, "monotonic", side_effect=lambda: now),
+            patch.object(Sign.time, "sleep"),
+            patch.object(Sign, "print"),
         ):
-            success = Sign._ensure_region("ios", "cross", timeout=5.0)
+            self.assertTrue(Sign._ensure_region("ios", "same"))
+        self.assertEqual(click.call_args_list, [
+            call(Sign.REGION_SWITCH_CLICK_REGION, "切换区服"),
+            call(Sign.REGION_CARD_CLICK_REGIONS["bottom_right"], "切换到狐之宴"),
+        ] * 2)
 
-        self.assertTrue(success)
-        self.assertEqual(clicks[0][0], Sign.REGION_SWITCH_CLICK_REGION)
-        self.assertEqual(
-            clicks[1][0],
-            Sign.REGION_CARD_CLICK_REGIONS["left"],
-        )
+    def test_missing_or_duplicate_target_is_rechecked_without_clicking(self):
+        texts = {position: [] for position in Sign.REGION_CARD_CLICK_REGIONS}
+        for cards in ({}, {"top_right": "same", "bottom_right": "same"}):
+            with (
+                self.subTest(cards=cards),
+                patch.object(Sign, "_take_frame", return_value="selector"),
+                patch.object(Sign, "_match", side_effect=self._match_selector),
+                patch.object(Sign, "_recognize_region_cards", return_value=(cards, texts)) as recognize,
+                patch.object(Sign, "_recognize_enter_game") as enter,
+                patch.object(Sign, "_click_region") as click,
+                patch.object(Sign, "_report_timeout") as timeout,
+                patch.object(Sign.time, "monotonic", side_effect=[0, 0, 0, 1, 1, 3, 3, 30]),
+                patch.object(Sign, "print") as log,
+            ):
+                self.assertFalse(Sign._ensure_region("ios", "same"))
+                self.assertEqual(recognize.call_count, 2)
+                enter.assert_not_called()
+                click.assert_not_called()
+                timeout.assert_called_once_with("wait_region_same", "selector")
+                self.assertIn(str(texts), log.call_args.args[0])
 
 
 class LikeModeTests(unittest.TestCase):
-    def test_cross_region_only_mode_skips_normal_friend(self) -> None:
-        with (
-            patch.object(Like.utils, "connect_to_mumu"),
-            patch.object(Like, "_ensure_friend_menu_expanded", return_value=True),
-            patch.object(Like, "_wait_and_click", return_value=True),
-            patch.object(Like, "_wait_for_active_category", return_value="friend"),
-            patch.object(Like, "_switch_category", return_value=True) as switch,
-            patch.object(Like, "_like_cross_region_friends", return_value=True) as cross,
-            patch.object(Like, "_like_current_category", return_value=True) as normal,
-            patch.object(Like, "_wait_for_main", return_value=True),
-        ):
-            success = Like.run(cross_region_only=True)
+    def test_like_counts_for_each_server_and_either_initial_tab(self) -> None:
+        for cross_account, cross_count in ((False, 2), (True, 1)):
+            for first, second in (("friend", "cross_region"), ("cross_region", "friend")):
+                with (
+                    self.subTest(cross_account=cross_account, first=first),
+                    patch.object(Like.utils, "connect_to_mumu"),
+                    patch.object(Like, "_ensure_friend_menu_expanded", return_value=True),
+                    patch.object(Like, "_wait_and_click", return_value=True),
+                    patch.object(Like, "_wait_for_active_category", return_value=first),
+                    patch.object(Like, "_switch_category", return_value=True) as switch,
+                    patch.object(Like, "_like_current_category", return_value=True) as like,
+                    patch.object(Like, "_click_region") as select,
+                    patch.object(Like, "_wait_for_main", return_value=True),
+                    patch.object(Like.time, "sleep"),
+                ):
+                    self.assertTrue(Like.run(cross_region_only=cross_account))
 
-        self.assertTrue(success)
-        switch.assert_called_once_with("cross_region")
-        cross.assert_called_once_with()
-        normal.assert_not_called()
+                switch.assert_called_once_with(second)
+                by_category = {
+                    "friend": [call("friend")],
+                    "cross_region": [call("cross_region", friend_number=index) for index in range(1, cross_count + 1)],
+                }
+                self.assertEqual(like.call_args_list, by_category[first] + by_category[second])
+                self.assertEqual([entry.args[0] for entry in select.call_args_list],
+                                 list(Like.CROSS_REGION_FRIEND_CLICK_REGIONS[:cross_count]))
 
 
 if __name__ == "__main__":
