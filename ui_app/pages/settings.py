@@ -15,6 +15,7 @@ import traceback
 import webbrowser
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -29,7 +30,20 @@ from ui_app.settings_store import *
 from ui_app.components import *
 
 
+_UI_SETTINGS_LOCK = threading.Lock()
+
+
 class SettingsPageMixin:
+    GLOBAL_NUMBERS = {
+        "screenshot_interval": (float, 0.1, 10),
+        "battle_detection_interval": (float, 0.1, 10),
+        "log_max_lines": (int, 50, 2000),
+        "recovery_retry_count": (int, 0, 5),
+        "recovery_timeout_seconds": (float, 10, 600),
+        "recovery_unknown_grace_seconds": (float, 1, 60),
+        "error_screenshot_keep_count": (int, 0, 500),
+    }
+
     def _build_settings_page(self) -> ft.Control:
         self.settings_sections = {
             "global": self._build_global_settings_panel(),
@@ -140,7 +154,7 @@ class SettingsPageMixin:
                     spacing=8,
                 ),
                 ft.Text(
-                    "填写游戏中显示的完整区名，用于登录识别；保存后重启程序生效。",
+                    "填写游戏中显示的完整区名，重启程序后用于登录识别。",
                     size=12,
                     color=COLORS["muted"],
                 ),
@@ -181,7 +195,6 @@ class SettingsPageMixin:
                 ft.Row(
                     [
                         self.serverchan_sendkey,
-                        self.serverchan_save_key_button,
                         self.serverchan_clear_key_button,
                     ],
                     spacing=8,
@@ -192,17 +205,7 @@ class SettingsPageMixin:
                     size=11,
                     color=COLORS["muted"],
                 ),
-                ft.Row(
-                    [
-                        self.settings_message,
-                        ft.Button(
-                            content="保存",
-                            icon=ft.Icons.SAVE_ROUNDED,
-                            on_click=self.save_settings,
-                        ),
-                    ],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                ),
+                self.settings_message,
             ],
             spacing=8,
         )
@@ -387,9 +390,9 @@ class SettingsPageMixin:
                     color=COLORS["muted"],
                 ),
                 ft.Divider(height=10, color=COLORS["border"]),
-                self.cross_region_enabled,
+                ft.Row([self.cross_region_enabled, self.cross_region_weekly_enabled]),
                 ft.Text(
-                    "开启后可独立选择跨区日常任务，与同区任务及完成进度分开保存。",
+                    "启用跨区账号后，可选择跨区日常任务，也可开启跨区周常。",
                     size=11,
                     color=COLORS["muted"],
                 ),
@@ -399,32 +402,22 @@ class SettingsPageMixin:
                         ft.Button(
                             content="全选",
                             icon=ft.Icons.SELECT_ALL_ROUNDED,
-                            on_click=lambda _event: self._set_all_task_settings(True),
+                            on_click=partial(self._set_all_task_settings, True),
                         ),
                         ft.Button(
                             content="清空",
                             icon=ft.Icons.DESELECT_ROUNDED,
-                            on_click=lambda _event: self._set_all_task_settings(False),
+                            on_click=partial(self._set_all_task_settings, False),
                         ),
                     ],
                     spacing=8,
                 ),
-                ft.Row(
-                    [
-                        self.task_settings_message,
-                        ft.Button(
-                            content="保存任务设置",
-                            icon=ft.Icons.SAVE_ROUNDED,
-                            bgcolor=COLORS["active"],
-                            color="#07111F",
-                            on_click=self.save_task_settings,
-                        ),
-                    ],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                ),
+                self.task_settings_message,
             ],
             spacing=8,
+            disabled=self.running,
         )
+        self.task_settings_form = task_settings_content
         return self._panel(
             "任务设置",
             ft.Icons.TUNE_ROUNDED,
@@ -474,6 +467,8 @@ class SettingsPageMixin:
                 checkbox.disabled = True
             self.cross_region_enabled.disabled = True
             self.cross_region_enabled.value = False
+            self.cross_region_weekly_enabled.disabled = True
+            self.cross_region_weekly_enabled.value = False
             self.cross_region_tasks_control.visible = False
             self.heart_team_role_setting.disabled = True
             self.heart_team_role_setting.value = "none"
@@ -527,6 +522,10 @@ class SettingsPageMixin:
             isinstance(system_state, dict)
             and controller.cross_region_is_enabled(system_state)
         )
+        self.cross_region_weekly_enabled.disabled = not self.cross_region_enabled.value
+        self.cross_region_weekly_enabled.value = bool(
+            system_state is not None and system_state.get("cross_region_weekly_enabled") is True
+        )
         self.cross_region_tasks_control.visible = bool(self.cross_region_enabled.value)
         for task, checkbox in self.cross_region_task_checks.items():
             checkbox.disabled = system_state is None or not self.cross_region_enabled.value
@@ -541,61 +540,47 @@ class SettingsPageMixin:
             else None
         )
         self.heart_team_role_setting.value = selected_heart_role or "none"
-        heart_checkbox = self.task_settings_checks[controller.HEART_TEAM_TASK]
-        if selected_heart_role not in controller.HEART_TEAM_ROLES:
-            heart_checkbox.value = False
-            heart_checkbox.disabled = True
+        self._sync_heart_task_checks()
 
 
-    def _on_task_settings_role_selected(self, _event: Any = None) -> None:
+    async def _on_task_settings_role_selected(self, _event: Any = None) -> None:
         self.task_settings_message.value = ""
         self._apply_task_settings_selection()
         self._safe_update()
 
 
-    def _on_cross_region_setting_changed(self, _event: Any = None) -> None:
+    async def _autosave_task_settings(self, _event: Any = None) -> None:
+        self.cross_region_weekly_enabled.disabled = not self.cross_region_enabled.value
         self.cross_region_tasks_control.visible = bool(self.cross_region_enabled.value)
         self.cross_region_heart_role.disabled = not self.cross_region_enabled.value
         for checkbox in self.cross_region_task_checks.values():
             checkbox.disabled = not self.cross_region_enabled.value
-        self.task_settings_message.value = "尚未保存"
-        self.task_settings_message.color = COLORS["warning"]
-        self._safe_update()
+        self._sync_heart_task_checks()
+        self.save_task_settings()
 
 
-    def _on_heart_team_role_selected(self, _event: Any = None) -> None:
-        heart_checkbox = self.task_settings_checks[controller.HEART_TEAM_TASK]
-        has_role = (
-            self.heart_team_role_setting.value
-            in controller.HEART_TEAM_ROLES
-        )
-        heart_checkbox.disabled = not has_role
-        if not has_role:
-            heart_checkbox.value = False
-        self.task_settings_message.value = "尚未保存"
-        self.task_settings_message.color = COLORS["warning"]
-        self._safe_update()
+    def _sync_heart_task_checks(self) -> None:
+        for checks, role in (
+            (self.task_settings_checks, self.heart_team_role_setting),
+            (self.cross_region_task_checks, self.cross_region_heart_role),
+        ):
+            checkbox = checks[controller.HEART_TEAM_TASK]
+            has_role = role.value in controller.HEART_TEAM_ROLES
+            checkbox.disabled = role.disabled or not has_role
+            if not has_role:
+                checkbox.value = False
 
 
-    def _set_all_task_settings(self, enabled: bool) -> None:
+    async def _set_all_task_settings(self, enabled: bool, _event: Any = None) -> None:
         if self.task_settings_role.value is None:
             return
-        for checkbox in self.task_settings_checks.values():
-            checkbox.value = enabled
-        if self.cross_region_enabled.value:
-            for checkbox in self.cross_region_task_checks.values():
+        for checkbox in (*self.task_settings_checks.values(), *self.cross_region_task_checks.values()):
+            if not checkbox.disabled:
                 checkbox.value = enabled
-        if (
-            self.heart_team_role_setting.value
-            not in controller.HEART_TEAM_ROLES
-        ):
-            self.task_settings_checks[controller.HEART_TEAM_TASK].value = False
-        self.task_settings_message.value = "尚未保存"
-        self.task_settings_message.color = COLORS["warning"]
-        self._safe_update()
+        self.save_task_settings()
 
 
-    def refresh_task_settings(self, _event: Any = None) -> None:
+    async def refresh_task_settings(self, _event: Any = None) -> None:
         if self.running:
             self.task_settings_message.value = "一键长草运行中，暂不能刷新"
             self.task_settings_message.color = COLORS["warning"]
@@ -624,6 +609,7 @@ class SettingsPageMixin:
             system_state["cross_region_enabled"] = bool(
                 self.cross_region_enabled.value
             )
+            system_state["cross_region_weekly_enabled"] = bool(self.cross_region_weekly_enabled.value)
             system_state["cross_region_task_enabled"] = {
                 task: bool(checkbox.value) for task, checkbox in self.cross_region_task_checks.items()
             }
@@ -646,6 +632,7 @@ class SettingsPageMixin:
             }
             controller.save_state(state, controller.STATUS_PATH)
         except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
+            self._apply_task_settings_selection()
             self.task_settings_message.value = f"保存失败：{exc}"
             self.task_settings_message.color = COLORS["error"]
             self._safe_update()
@@ -672,19 +659,38 @@ class SettingsPageMixin:
         self.serverchan_sendkey.hint_text = (
             "环境变量已配置；留空不会修改"
             if configured
-            else "输入 SendKey 后点击保存 API"
+            else "输入 SendKey 后自动保存"
         )
 
 
-    def _on_serverchan_enabled_changed(self, _event: Any = None) -> None:
-        self.settings["serverchan_enabled"] = bool(self.serverchan_enabled.value)
+    async def _on_serverchan_enabled_changed(self, _event: Any = None) -> None:
+        enabled = bool(self.serverchan_enabled.value)
+        if enabled and not get_serverchan_sendkey():
+            pending_key = str(self.serverchan_sendkey.value or "").strip()
+            if not pending_key or not self.save_serverchan_key():
+                self.serverchan_enabled.value = bool(self.settings.get("serverchan_enabled"))
+                if not pending_key:
+                    self.serverchan_status.value = "请先配置 SendKey"
+                    self.serverchan_status.color = COLORS["error"]
+                self._safe_update()
+                return
         self._refresh_serverchan_status()
         try:
-            save_ui_settings(self.settings)
+            self._save_ui_changes({"serverchan_enabled": enabled})
         except OSError as exc:
+            self.serverchan_enabled.value = bool(self.settings.get("serverchan_enabled"))
             self.serverchan_status.value = f"保存推送开关失败：{exc}"
             self.serverchan_status.color = COLORS["error"]
         self._safe_update()
+
+
+    async def _autosave_serverchan_key(self, _event: Any = None) -> None:
+        if str(self.serverchan_sendkey.value or "").strip():
+            self.save_serverchan_key()
+        else:
+            self.serverchan_sendkey.error_text = None
+            self._refresh_serverchan_status()
+            self._safe_update()
 
 
     def save_serverchan_key(self, _event: Any = None) -> bool:
@@ -697,20 +703,21 @@ class SettingsPageMixin:
         try:
             set_project_sendkey(send_key)
         except (OSError, ValueError) as exc:
-            self.serverchan_status.value = f"保存 API 失败：{exc}"
-            self.serverchan_status.color = COLORS["error"]
+            self.serverchan_sendkey.error_text = "SendKey 格式有误" if isinstance(exc, ValueError) else "无法保存 SendKey"
             self._safe_update()
             return False
-        finally:
-            send_key = ""
         self.serverchan_sendkey.value = ""
+        self.serverchan_sendkey.error_text = None
         self._refresh_serverchan_status()
         self._safe_update()
         return True
 
 
-    def clear_serverchan_key(self, _event: Any = None) -> None:
+    async def clear_serverchan_key(self, _event: Any = None) -> None:
         try:
+            if self.settings.get("serverchan_enabled"):
+                self._save_ui_changes({"serverchan_enabled": False})
+                self.serverchan_enabled.value = False
             clear_project_sendkey()
         except OSError:
             self.serverchan_status.value = "清除 API 失败，请检查系统权限"
@@ -718,6 +725,7 @@ class SettingsPageMixin:
             self._safe_update()
             return
         self.serverchan_sendkey.value = ""
+        self.serverchan_sendkey.error_text = None
         self._refresh_serverchan_status()
         self._safe_update()
 
@@ -738,8 +746,7 @@ class SettingsPageMixin:
         )
         if selected and selected[0].path:
             self.adb_path_field.value = selected[0].path
-            self.settings_message.value = ""
-            self._safe_update()
+            self._save_global_field(self.adb_path_field)
 
 
     async def pick_mumu_path(self, _event: Any = None) -> None:
@@ -751,7 +758,7 @@ class SettingsPageMixin:
         )
         if selected:
             self.mumu_path_field.value = selected
-            self.refresh_mumu_instances()
+            self._save_global_field(self.mumu_path_field)
 
 
     def _mumu_dropdown_options(self) -> list[ft.DropdownOption]:
@@ -796,16 +803,21 @@ class SettingsPageMixin:
             self.mumu_status.color = COLORS["error"]
 
 
-    def _on_mumu_selected(self, _event: Any = None) -> None:
+    async def _on_mumu_selected(self, _event: Any = None) -> None:
         self._update_mumu_status()
-        self.settings_message.value = ""
-        self._safe_update()
+        self._save_global_field(self.mumu_instance)
+
+
+    async def _on_mumu_refresh(self, _event: Any = None) -> None:
+        self.refresh_mumu_instances()
+        if self._selected_mumu() is not None:
+            self._save_global_field(self.mumu_instance)
 
 
     def refresh_mumu_instances(self, _event: Any = None) -> None:
         if self.running or self.tool_running:
             return
-        current_index = str(self.mumu_instance.value or "")
+        current_index = str(self.mumu_instance.value or self.settings.get("mumu_index") or "")
         mumu_path = str(self.mumu_path_field.value or DEFAULT_MUMU_PATH)
         manager_path = resolve_mumu_manager_path(mumu_path)
         detected_adb = resolve_mumu_adb_path(mumu_path)
@@ -845,143 +857,147 @@ class SettingsPageMixin:
         self._safe_update()
 
 
-    def _read_settings_from_fields(self) -> Optional[dict[str, Any]]:
-        same_region_name = str(self.same_region_name.value or "").strip()
-        cross_region_name = str(self.cross_region_name.value or "").strip()
-        self.same_region_name.error_text = None if same_region_name else "请输入同区区名"
-        self.cross_region_name.error_text = None if cross_region_name else "请输入跨区区名"
-        if same_region_name and same_region_name == cross_region_name:
+    def _save_ui_changes(self, changes: dict[str, Any]) -> None:
+        with _UI_SETTINGS_LOCK:
+            settings = self.settings | changes
+            if settings != self.settings:
+                save_ui_settings(settings)
+                self.settings = settings
+
+
+    def _read_region_settings(self, edited: Optional[str] = None) -> dict[str, str]:
+        fields = {
+            "same_region_name": self.same_region_name,
+            "cross_region_name": self.cross_region_name,
+        }
+        values = {key: str(field.value or "").strip() for key, field in fields.items()}
+        same, cross = values.values()
+        if same and cross and same != cross:
+            for field in fields.values():
+                field.error_text = None
+            return values
+        if edited is not None:
+            other = "cross_region_name" if edited == "same_region_name" else "same_region_name"
+            if not values[edited]:
+                raise ValueError("请输入区服名称")
+            if values[edited] == (values[other] or self.settings.get(other)):
+                raise ValueError("同区和跨区区名不能相同")
+            return {edited: values[edited]}
+        self.same_region_name.error_text = None if same else "请输入同区区名"
+        self.cross_region_name.error_text = None if cross else "请输入跨区区名"
+        if same and same == cross:
             self.cross_region_name.error_text = "跨区区名不能与同区相同"
-        if self.same_region_name.error_text or self.cross_region_name.error_text:
-            self.settings_message.value = "请检查区服设置"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        adb_path = Path(str(self.adb_path_field.value or "").strip()).expanduser()
-        mumu_path = Path(
-            str(self.mumu_path_field.value or "").strip()
-        ).expanduser()
-        if not adb_path.is_file():
-            self.settings_message.value = "请选择有效的 adb.exe"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if not mumu_path.is_dir():
-            self.settings_message.value = "请选择有效的 MuMu 安装目录"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if not resolve_mumu_manager_path(mumu_path).is_file():
-            self.settings_message.value = "MuMu 目录中未找到 MuMuManager.exe"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        selected_mumu = self._selected_mumu()
-        if selected_mumu is None:
-            self.settings_message.value = "请先选择 MuMu 实例"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
+        raise ValueError("请检查区服设置")
+
+
+    def _read_global_number(self, key: str) -> int | float:
+        field = getattr(self, key)
+        convert, lower, upper = self.GLOBAL_NUMBERS[key]
+        message = f"请输入 {lower}–{upper} 范围内的" + ("整数" if convert is int else "数字")
         try:
-            interval = float(str(self.screenshot_interval.value).strip())
-            battle_interval = float(
-                str(self.battle_detection_interval.value).strip()
-            )
-            max_lines = int(str(self.log_max_lines.value).strip())
-            secret_attempts = int(str(self.secret_attempts_field.value).strip())
-            market_refresh_count = int(
-                str(self.market_refresh_count_field.value).strip()
-            )
-            recovery_retries = int(
-                str(self.recovery_retry_count.value).strip()
-            )
-            recovery_timeout = float(
-                str(self.recovery_timeout_seconds.value).strip()
-            )
-            unknown_grace = float(
-                str(self.recovery_unknown_grace_seconds.value).strip()
-            )
-            screenshot_keep_count = int(
-                str(self.error_screenshot_keep_count.value).strip()
-            )
+            value = convert(str(field.value or "").strip())
         except ValueError:
-            self.settings_message.value = "参数必须是数字"
+            raise ValueError(message) from None
+        if not lower <= value <= upper:
+            raise ValueError(message)
+        return value
+
+
+    def _read_global_field(self, field: Any) -> dict[str, Any]:
+        key = field.data
+        if key in ("same_region_name", "cross_region_name"):
+            return self._read_region_settings(edited=key)
+        if key == "adb_path":
+            path = Path(str(field.value or "").strip()).expanduser()
+            if not path.is_file():
+                raise ValueError("请选择有效的 adb.exe")
+            return {key: str(path)}
+        if key == "mumu_path":
+            path = Path(str(field.value or "").strip()).expanduser()
+            if not path.is_dir():
+                raise ValueError("请选择有效的 MuMu 安装目录")
+            if not resolve_mumu_manager_path(path).is_file():
+                raise ValueError("MuMu 目录中未找到 MuMuManager.exe")
+            return {key: str(path)}
+        if key == "mumu_index":
+            selected = self._selected_mumu()
+            if selected is None:
+                raise ValueError("请先选择 MuMu 实例")
+            return {"mumu_index": selected["index"], "adb_port": selected["adb_port"]}
+        if key == "touch_method":
+            return {key: "minitouch" if field.value == "minitouch" else "adb"}
+        return {key: self._read_global_number(key)}
+
+
+    async def _autosave_global_field(self, event: Any) -> None:
+        self._save_global_field(event.control)
+
+
+    def _save_global_field(self, field: Any) -> None:
+        try:
+            changes = self._read_global_field(field)
+            key = field.data
+            timing = {"recovery_timeout_seconds", "recovery_unknown_grace_seconds"}
+            if key in timing:
+                other, = timing - {key}
+                try:
+                    changes[other] = self._read_global_number(other)
+                except ValueError:
+                    pass
+                effective = self.settings | changes
+                if effective["recovery_unknown_grace_seconds"] > effective["recovery_timeout_seconds"]:
+                    raise ValueError("未知界面容忍时间不能超过恢复最长时间")
+                if other in changes:
+                    getattr(self, other).error_text = None
+            if key == "mumu_path" and changes[key] != self.settings.get(key):
+                self.refresh_mumu_instances()
+                if self._selected_mumu() is not None:
+                    changes.update(self._read_global_field(self.mumu_instance))
+                else:
+                    changes.update(mumu_index="", adb_port="")
+                if (adb_path := str(self.adb_path_field.value or "").strip()) and Path(adb_path).is_file():
+                    changes["adb_path"] = adb_path
+            self._save_ui_changes(changes)
+        except ValueError as exc:
+            field.error_text = str(exc)
+            self.settings_message.value = f"{field.label}：{exc}"
+            self.settings_message.color = COLORS["error"]
+        except OSError as exc:
+            field.error_text = "保存失败"
+            self.settings_message.value = f"保存失败：{exc}"
+            self.settings_message.color = COLORS["error"]
+        else:
+            field.error_text = None
+            self.settings_message.value = f"{field.label}已保存"
+            self.settings_message.color = COLORS["done"]
+        self._safe_update()
+
+
+    def _read_settings_from_fields(self) -> Optional[dict[str, Any]]:
+        try:
+            settings: dict[str, Any] = self._read_region_settings()
+            for field in (self.adb_path_field, self.mumu_path_field, self.mumu_instance, self.touch_method,
+                          *(getattr(self, key) for key in self.GLOBAL_NUMBERS)):
+                try:
+                    settings.update(self._read_global_field(field))
+                except ValueError as exc:
+                    field.error_text = str(exc)
+                    raise ValueError(f"{field.label}：{exc}") from None
+                field.error_text = None
+            if settings["recovery_unknown_grace_seconds"] > settings["recovery_timeout_seconds"]:
+                raise ValueError("未知界面容忍时间不能超过恢复最长时间")
+            secret_attempts = int(str(self.secret_attempts_field.value).strip())
+            market_refresh_count = int(str(self.market_refresh_count_field.value).strip())
+            if secret_attempts < 0 or market_refresh_count < 0:
+                raise ValueError("协战次数和商品刷新次数不能小于 0")
+        except ValueError as exc:
+            self.settings_message.value = str(exc)
             self.settings_message.color = COLORS["error"]
             self._safe_update()
             return None
-        if not 0.1 <= interval <= 10:
-            self.settings_message.value = "截图间隔需为 0.1–10"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if not 0.1 <= battle_interval <= 10:
-            self.settings_message.value = "战斗检测间隔需为 0.1–10"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if not 50 <= max_lines <= 2000:
-            self.settings_message.value = "日志行数需为 50–2000"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if secret_attempts < 0:
-            self.settings_message.value = "协战次数不能小于 0"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if market_refresh_count < 0:
-            self.settings_message.value = "商品刷新次数不能小于 0"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if not 0 <= recovery_retries <= 5:
-            self.settings_message.value = "任务恢复重试次数需为 0–5"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if not 10 <= recovery_timeout <= 600:
-            self.settings_message.value = "恢复最长时间需为 10–600 秒"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if not 1 <= unknown_grace <= 60:
-            self.settings_message.value = "未知界面容忍时间需为 1–60 秒"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if unknown_grace > recovery_timeout:
-            self.settings_message.value = "未知界面容忍时间不能超过恢复最长时间"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        if not 0 <= screenshot_keep_count <= 500:
-            self.settings_message.value = "报错截图保留数量需为 0–500"
-            self.settings_message.color = COLORS["error"]
-            self._safe_update()
-            return None
-        return {
-            "same_region_name": same_region_name,
-            "cross_region_name": cross_region_name,
-            "screenshot_interval": interval,
-            "touch_method": "minitouch" if self.touch_method.value == "minitouch" else "adb",
-            "battle_detection_interval": battle_interval,
-            "log_max_lines": max_lines,
-            "recovery_retry_count": recovery_retries,
-            "recovery_timeout_seconds": recovery_timeout,
-            "recovery_unknown_grace_seconds": unknown_grace,
-            "error_screenshot_keep_count": screenshot_keep_count,
-            "adb_path": str(adb_path),
-            "mumu_path": str(mumu_path),
-            "mumu_index": selected_mumu["index"],
-            "adb_port": selected_mumu["adb_port"],
+        return settings | {
             "secret_battle_attempts": secret_attempts,
             "market_sniper_refresh_count": market_refresh_count,
-            "wallpaper_path": str(self.wallpaper_path_field.value or ""),
-            "wallpaper_opacity": float(self.wallpaper_opacity.value or 0) / 100.0,
-            "wallpaper_blur": float(self.wallpaper_blur.value or 0),
-            "wallpaper_fit": str(self.wallpaper_fit.value or "cover"),
-            "monet_enabled": bool(self.monet_enabled.value),
-            "monet_palette": dict(self.settings.get("monet_palette", {})),
             "hide_unavailable_tasks": bool(self.hide_unavailable_tasks.value),
             "serverchan_enabled": bool(self.serverchan_enabled.value),
         }
@@ -1015,13 +1031,12 @@ class SettingsPageMixin:
                 settings["super_oni_instances"] = [str(field.value) for field in
                     (self.super_oni_primary, self.super_oni_secondary) if field.value]
                 settings["super_oni_bonus"] = [bool(self.super_oni_primary_bonus.value), bool(self.super_oni_secondary_bonus.value)]
-            save_ui_settings(settings)
+            self._save_ui_changes(settings)
         except OSError as exc:
             self.settings_message.value = f"保存失败：{exc}"
             self.settings_message.color = COLORS["error"]
             self._safe_update()
             return False
-        self.settings = settings
         self.settings_message.value = "已保存"
         self.settings_message.color = COLORS["done"]
         self._safe_update()
@@ -1031,3 +1046,5 @@ class SettingsPageMixin:
     def _set_global_settings_disabled(self, disabled: bool) -> None:
         for control in self.global_setting_controls:
             control.disabled = disabled
+        if hasattr(self, "task_settings_form"):
+            self.task_settings_form.disabled = self.running

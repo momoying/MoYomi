@@ -354,6 +354,24 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
         elif island_clicked:
             retry_at = None
         _wait(max(0, next_poll - time.monotonic()), stop_event)
+
+    if leaving:
+        _wait(0, stop_event)
+        frame = DEVICE.screenshot()
+        if frame is not None and frame.shape[:2] == (720, 1280):
+            cancel = _recognize(frame, ("summon_cancel",))
+            if cancel is not None:
+                _wait(0, stop_event)
+                if not click_match(cancel, click_callback):
+                    return None
+                _wait(TRANSITION_RECHECK_DELAY, stop_event)
+                frame = DEVICE.screenshot()
+            if (frame is not None and frame.shape[:2] == (720, 1280)
+                    and (cancel is None or _find(frame, "summon_cancel") is None)):
+                match = _recognize(frame, expected)
+                if match is not None:
+                    return match
+
     if previous is not None:
         _, node, _, template = previous
         label = node or TEMPLATE_LABELS[template]

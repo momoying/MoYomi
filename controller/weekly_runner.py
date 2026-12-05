@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -64,7 +65,7 @@ def run_weekly(
 
     print("待执行周常队列：")
     for index, item in enumerate(work_queue, start=1):
-        print(f"  {index}. {item.account_name} / {item.system}: 寄售屋")
+        print(f"  {index}. {item.account_name} / {item.system} / {REGION_LABELS[item.region]}: 寄售屋")
 
     try:
         services = services or _services_from_runtime_settings(runtime_settings)
@@ -103,6 +104,7 @@ def run_weekly(
                 "error",
                 account=first_item.account_name,
                 system=first_item.system,
+                region=first_item.region,
                 phase="startup_recovery",
                 message=recovery_message,
             )
@@ -110,20 +112,30 @@ def run_weekly(
 
     previous_account: Optional[str] = None
     first_login = True
-    for item in work_queue:
+    pending = deque(work_queue)
+    while pending:
         if stop_event is not None and stop_event.is_set():
             print("周常中控已安全停止")
             _emit_event(event_callback, "controller_stopped")
             return False
 
+        item = pending.popleft()
         account_name = item.account_name
         system = item.system
+        region = item.region
+        next_item = pending[0] if pending else None
+        prefer_current = (
+            services.sign_in_preferred is not None
+            and next_item is not None
+            and (next_item.account_name, next_item.system) == (account_name, system)
+            and next_item.region != region
+        )
         _emit_event(
             event_callback,
             "account_started",
             account=account_name,
             system=system,
-            region=SAME_REGION,
+            region=None if prefer_current else region,
             phase="select_account",
         )
         if first_login:
@@ -146,6 +158,7 @@ def run_weekly(
                 "error",
                 account=account_name,
                 system=system,
+                region=None if prefer_current else region,
                 phase="select_account",
                 message=message,
             )
@@ -159,14 +172,26 @@ def run_weekly(
             "account_phase",
             account=account_name,
             system=system,
+            region=None if prefer_current else region,
             phase="sign_in",
         )
-        login_outcome = _invoke_account_action(services.sign_in, system, SAME_REGION, stop_event=stop_event)
-        if not login_outcome.completed:
+        if prefer_current:
+            login_outcome = _invoke_account_action(
+                services.sign_in_preferred, system, region, next_item.region, stop_event=stop_event,
+            )
+            login_valid = login_outcome.completed and login_outcome.result in (region, next_item.region)
+            if login_valid and login_outcome.result == next_item.region:
+                item, pending[0] = next_item, item
+                region = item.region
+        else:
+            login_outcome = _invoke_account_action(services.sign_in, system, region, stop_event=stop_event)
+            login_valid = login_outcome.completed
+        if not login_valid:
             if login_outcome.failure_kind == "cancelled":
                 _emit_event(event_callback, "controller_stopped")
                 return False
-            message = f"{account_name} / {system} / {REGION_LABELS[SAME_REGION]} 登录失败；{login_outcome.stage or '登录'}：{login_outcome.reason or '执行失败'}"
+            region_label = "同区或跨区" if prefer_current else REGION_LABELS[region]
+            message = f"{account_name} / {system} / {region_label} 登录失败；{login_outcome.stage or '登录'}：{login_outcome.reason or '执行失败'}"
             if not (stop_event is not None and stop_event.is_set()):
                 capture_error_screenshot("account_sign", login_outcome.stage or "login_failed",
                                          **({"frame": login_outcome.frame} if login_outcome.frame is not None else {}))
@@ -175,6 +200,7 @@ def run_weekly(
                 "error",
                 account=account_name,
                 system=system,
+                region=None if prefer_current else region,
                 phase="sign_in",
                 message=message,
             )
@@ -192,7 +218,7 @@ def run_weekly(
 
         completed_at = now_provider().astimezone().isoformat(timespec="seconds")
         result = outcome.result
-        record = weekly_task_record(weekly_state, account_name, system)
+        record = weekly_task_record(weekly_state, account_name, system, region)
         record["completed_at"] = completed_at
         record["result"] = result
         save_weekly_state(weekly_state, weekly_status_path)
@@ -206,7 +232,7 @@ def run_weekly(
             "task_completed",
             account=account_name,
             system=system,
-            region=SAME_REGION,
+            region=region,
             task=CONSIGNMENT_HOUSE_TASK,
             timestamp=completed_at,
             detail=detail,

@@ -419,6 +419,58 @@ class RokuDoTests(TestCase):
                 self.assertEqual(capture_times, expected_captures)
                 self.assertEqual(click_times, expected_clicks)
 
+    def test_leave_timeout_cancels_summon_and_rechecks_island_once(self):
+        popup = np.zeros((720, 1280, 3), dtype=np.uint8)
+        cancel_area = place_template(popup, rokudo.IMAGES["summon_cancel"], 436, 407)
+        map_frame = island_map()
+        place_template(map_frame, rokudo.NODES["神秘"], 650, 320)
+        previous = ("hub", None, ((1150, 620, 1200, 670),), "leave")
+        timeout = 1.5
+
+        for recovered_frame in (map_frame, popup, np.zeros_like(popup)):
+            with self.subTest(island_found=recovered_frame is map_frame, popup_still_open=recovered_frame is popup):
+                now = 0.0
+                capture_times = []
+                click_times = []
+                on_click = Mock()
+
+                def wait(seconds, _stop_event):
+                    nonlocal now
+                    now += seconds
+
+                def capture():
+                    capture_times.append(now)
+                    return recovered_frame if click_times else popup
+
+                def tap(*_point, **_options):
+                    click_times.append(now)
+                    return True
+
+                with (
+                    patch.object(rokudo.time, "monotonic", side_effect=lambda: now),
+                    patch.object(rokudo, "_wait", side_effect=wait),
+                    patch.object(rokudo.DEVICE, "screenshot", side_effect=capture),
+                    patch.object(rokudo.DEVICE, "click", side_effect=tap) as click,
+                ):
+                    result, report = run_task_call(
+                        rokudo._wait_for_page, rokudo.ROUTE_PAGES, timeout, None,
+                        previous=previous, click_callback=on_click,
+                    )
+
+                click.assert_called_once()
+                x, y = click.call_args.args
+                left, top, right, bottom = cancel_area
+                self.assertTrue(left < x < right and top < y < bottom)
+                on_click.assert_called_once_with("summon_cancel", (x, y))
+                self.assertGreaterEqual(click_times[0], timeout)
+                self.assertEqual(capture_times[-2:], [click_times[0], click_times[0] + .5])
+                if recovered_frame is map_frame:
+                    self.assertEqual(result[:2], ("map", "神秘"))
+                    self.assertIsNone(report.reason)
+                else:
+                    self.assertIsNone(result)
+                    self.assertIn("点击「离开」后，等待下一界面超时", report.reason)
+
     def test_reward_popup_retries_in_lower_blank_area_until_page_changes(self):
         def reward_frame(name):
             asset = rokudo.IMAGES[name]

@@ -202,8 +202,11 @@ class UiCompatibilityTests(unittest.TestCase):
         same_heading = next(c for c in controls if isinstance(c, ft.Text) and c.value == "同区任务")
         same_grid = next(c for c in controls if isinstance(c, ft.ResponsiveRow))
         cross_grid = next(c for c in dashboard.cross_region_tasks_control.controls if isinstance(c, ft.ResponsiveRow))
+        switches = next(c for c in controls if isinstance(c, ft.Row) and dashboard.cross_region_enabled in c.controls)
         self.assertEqual(dashboard.cross_region_enabled.label, "启用跨区账号")
-        self.assertLess(controls.index(same_heading), controls.index(dashboard.cross_region_enabled))
+        self.assertEqual(dashboard.cross_region_weekly_enabled.label, "启用跨区周常")
+        self.assertEqual(switches.controls, [dashboard.cross_region_enabled, dashboard.cross_region_weekly_enabled])
+        self.assertLess(controls.index(same_heading), controls.index(switches))
         self.assertLess(controls.index(same_grid), controls.index(dashboard.cross_region_tasks_control))
         for grid, checks in ((same_grid, dashboard.task_settings_checks),
                              (cross_grid, dashboard.cross_region_task_checks)):

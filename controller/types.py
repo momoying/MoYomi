@@ -23,6 +23,7 @@ class ControllerServices:
     task_completion_recoveries: dict[str, Callable[[Any], Any]] = field(
         default_factory=dict
     )
+    sign_in_preferred: Optional[Callable[[str, str, str], Optional[str]]] = None
 
 
 @dataclass(frozen=True)

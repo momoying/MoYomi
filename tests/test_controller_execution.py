@@ -23,6 +23,7 @@ from controller.constants import (
     MERCHANT_TASK,
     SAME_REGION,
     STATUS_VERSION,
+    WEEKLY_MODE,
 )
 from controller.types import ControllerServices, TaskWork, WorkItem
 from ui_app.components import AccountCardView
@@ -641,6 +642,67 @@ class ControllerExecutionTests(unittest.TestCase):
         self.assertEqual(self.events[-1]["type"], "controller_stopped")
         self.screenshots.assert_not_called()
 
+    def test_weekly_prefers_current_region_and_finishes_account_before_switching(self):
+        state, _ = state_store.load_state(self.path)
+        system = state["accounts"]["account"]["systems"]["IOS"]
+        system.update(cross_region_enabled=True, cross_region_weekly_enabled=True)
+        state["accounts"]["other"] = {"systems": {"IOS": dict(system)}}
+        state["accounts"]["account"]["systems"]["Android"] = state_store._empty_system_state()
+        state_store.save_state(state, self.path)
+        state_store.save_weekly_state({"version": 1, "accounts": {"account": {"systems": {
+            "Android": {CONSIGNMENT_HOUSE_TASK: {"completed_at": NOW.isoformat(), "result": "purchased"}},
+        }}}}, self.weekly_path)
+
+        def build_queue(daily, weekly, now):
+            return build_weekly_work_queue(daily, weekly, now, shuffle_accounts=lambda _: None)
+
+        build_weekly_work_queue = weekly_runner.build_weekly_work_queue
+        calls = Mock()
+        self.services.select_account = calls.select_account
+        self.services.exit_to_login = calls.exit_to_login
+        self.services.sign_in = calls.sign_in
+        self.services.sign_in_preferred = calls.sign_in_preferred
+        calls.select_account.side_effect = lambda account, _: account
+        calls.exit_to_login.return_value = True
+        calls.sign_in.return_value = True
+        calls.sign_in_preferred.side_effect = [CROSS_REGION, SAME_REGION]
+        self.services.task_runners[CONSIGNMENT_HOUSE_TASK] = Mock(
+            side_effect=["already_purchased", "purchased", "purchased", "purchased"],
+        )
+        with patch.object(weekly_runner, "build_weekly_work_queue", side_effect=build_queue):
+            self.assertTrue(weekly_runner.run_weekly(
+                status_path=self.path, weekly_status_path=self.weekly_path,
+                services=self.services, now_provider=lambda: NOW, event_callback=self.events.append,
+            ))
+
+        self.assertEqual(calls.mock_calls, [
+            call.select_account("account", False),
+            call.sign_in_preferred("IOS", SAME_REGION, CROSS_REGION),
+            call.exit_to_login(),
+            call.sign_in("IOS", SAME_REGION),
+            call.select_account("other", True),
+            call.sign_in_preferred("IOS", SAME_REGION, CROSS_REGION),
+            call.exit_to_login(),
+            call.sign_in("IOS", CROSS_REGION),
+        ])
+        weekly, _ = state_store.load_weekly_state(self.weekly_path, state)
+        same = state_store.weekly_task_record(weekly, "account", "IOS")
+        cross = state_store.weekly_task_record(weekly, "account", "IOS", CROSS_REGION)
+        self.assertEqual((same["result"], cross["result"]), ("purchased", "already_purchased"))
+        self.assertEqual(build_weekly_work_queue(state, weekly, NOW), [])
+        account_events = [event for event in self.events if event["type"] == "task_completed" and event["account"] == "account"]
+        self.assertEqual([event["region"] for event in account_events], [CROSS_REGION, SAME_REGION])
+
+        card = AccountCardView("account", "IOS", {CONSIGNMENT_HOUSE_TASK: {}}, NOW,
+                               task_mode=WEEKLY_MODE, cross_region_weekly_record={})
+        dashboard = DailyPageMixin()
+        dashboard.cards = {("account", "IOS"): card}
+        dashboard._apply_task_visibility = dashboard._refresh_task_summary = Mock()
+        dashboard._apply_controller_event(account_events[0])
+        self.assertEqual(card.status, "pending")
+        dashboard._apply_controller_event(account_events[1])
+        self.assertEqual(card.status, "done")
+
     def test_login_failure_is_reported_once_with_system_selection_stage(self):
         frame = object()
 
@@ -665,7 +727,7 @@ class TaskResultTests(unittest.TestCase):
         common = SimpleNamespace(
             run=Mock(), check_bounty=Mock(), check_merchant=Mock(),
             check_consignment_house=Mock(), recover_to_courtyard=Mock(),
-            select_account=Mock(), exit_to_login=Mock(),
+            select_account=Mock(), exit_to_login=Mock(), sign_in_preferred=Mock(),
         )
         generic = SimpleNamespace(recover_to_courtyard=Mock(return_value=True))
         heart = SimpleNamespace(
@@ -721,7 +783,7 @@ class TaskResultTests(unittest.TestCase):
         task_module = SimpleNamespace(
             run=Mock(), check_bounty=Mock(), check_merchant=Mock(),
             check_consignment_house=Mock(), recover_to_courtyard=Mock(),
-            select_account=Mock(), exit_to_login=Mock(),
+            select_account=Mock(), exit_to_login=Mock(), sign_in_preferred=Mock(),
         )
         timeout_recovery = SimpleNamespace(recover_to_courtyard=Mock(return_value=True))
 

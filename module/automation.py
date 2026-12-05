@@ -1099,5 +1099,5 @@ if __name__ == '__main__':
     frame = take_screenshot()
     # print('take_screenshot frame:', None if frame is None else frame.shape)
     # 需要保存时再调用：
-    # save_screenshot("screenshot.png", frame)
+    save_screenshot("screenshot.png", frame)
     # capture_screenshots(20)

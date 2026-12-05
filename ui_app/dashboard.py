@@ -12,7 +12,6 @@ import flet as ft
 import main as controller
 
 from module.appearance import DEFAULT_ACCENT
-from module.notifications import get_serverchan_sendkey
 from module import updater
 from ui_app.components import *
 from ui_app.constants import *
@@ -259,6 +258,8 @@ class AssistantDashboard(
             label="触控方式",
             value=self.settings["touch_method"],
             options=[ft.DropdownOption(key="minitouch", text="Minitouch"), ft.DropdownOption(key="adb", text="ADB")],
+            data="touch_method",
+            on_select=self._autosave_global_field,
         )
         self.mumu_path_field = ft.TextField(
             label="MuMu 路径",
@@ -294,13 +295,14 @@ class AssistantDashboard(
             dense=True,
             border_radius=10,
             expand=True,
+            data="mumu_index",
             on_select=self._on_mumu_selected,
         )
         self.mumu_refresh_button = ft.IconButton(
             icon=ft.Icons.SYNC_ROUNDED,
             icon_color=COLORS["muted"],
             tooltip="重新扫描 MuMu 实例",
-            on_click=self.refresh_mumu_instances,
+            on_click=self._on_mumu_refresh,
         )
         self.mumu_status = ft.Text(size=10, color=COLORS["muted"])
         self._update_mumu_status()
@@ -374,6 +376,16 @@ class AssistantDashboard(
             dense=True,
             expand=True,
         )
+        for key, field in (
+            ("adb_path", self.adb_path_field),
+            ("mumu_path", self.mumu_path_field),
+            ("same_region_name", self.same_region_name),
+            ("cross_region_name", self.cross_region_name),
+            *((key, getattr(self, key)) for key in self.GLOBAL_NUMBERS),
+        ):
+            field.data = key
+            field.on_blur = self._autosave_global_field
+            field.on_submit = self._autosave_global_field
         self.global_setting_controls = [
             self.touch_method,
             self.adb_path_field,
@@ -392,7 +404,7 @@ class AssistantDashboard(
             self.error_screenshot_keep_count,
             self.log_max_lines,
         ]
-        self.settings_message = ft.Text(size=11, color=COLORS["muted"])
+        self.settings_message = ft.Text("修改自动保存", size=11, color=COLORS["muted"])
         self.serverchan_enabled = ft.Switch(
             label="使用 Server酱 推送",
             value=bool(self.settings.get("serverchan_enabled", False)),
@@ -401,21 +413,13 @@ class AssistantDashboard(
         )
         self.serverchan_sendkey = ft.TextField(
             label="Server酱 SendKey / API",
-            hint_text=(
-                "环境变量已配置；留空不会修改"
-                if get_serverchan_sendkey()
-                else "输入 SendKey 后点击保存 API"
-            ),
             password=True,
             can_reveal_password=True,
             dense=True,
             border_radius=10,
             expand=True,
-        )
-        self.serverchan_save_key_button = ft.Button(
-            content="保存 API",
-            icon=ft.Icons.KEY_ROUNDED,
-            on_click=self.save_serverchan_key,
+            on_blur=self._autosave_serverchan_key,
+            on_submit=self._autosave_serverchan_key,
         )
         self.serverchan_clear_key_button = ft.Button(
             content="清除 API",
@@ -504,6 +508,7 @@ class AssistantDashboard(
             label="{value}%",
             active_color=COLORS["active"],
             on_change=self.preview_wallpaper_settings,
+            on_change_end=self._autosave_wallpaper_settings,
         )
         self.wallpaper_blur = ft.Slider(
             min=0,
@@ -513,6 +518,7 @@ class AssistantDashboard(
             label="{value}px",
             active_color=COLORS["active"],
             on_change=self.preview_wallpaper_settings,
+            on_change_end=self._autosave_wallpaper_settings,
         )
         self.wallpaper_fit = ft.Dropdown(
             label="背景填充模式",
@@ -525,15 +531,15 @@ class AssistantDashboard(
             ],
             dense=True,
             border_radius=10,
-            on_select=self.preview_wallpaper_settings,
+            on_select=self._autosave_wallpaper_settings,
         )
         self.monet_enabled = ft.Switch(
             label="莫奈取色",
             value=bool(self.settings.get("monet_enabled", True)),
             active_color=COLORS["active"],
-            on_change=self._on_monet_changed,
+            on_change=self._autosave_wallpaper_settings,
         )
-        self.wallpaper_message = ft.Text(size=11, color=COLORS["muted"])
+        self.wallpaper_message = ft.Text("修改自动保存", size=11, color=COLORS["muted"])
         self.monet_palette_row = ft.Row(spacing=8)
         self._refresh_monet_palette_preview()
         self.global_setting_controls.extend(
@@ -546,7 +552,6 @@ class AssistantDashboard(
                 self.monet_enabled,
                 self.serverchan_enabled,
                 self.serverchan_sendkey,
-                self.serverchan_save_key_button,
                 self.serverchan_clear_key_button,
                 self.update_check_button,
             ]
@@ -565,6 +570,7 @@ class AssistantDashboard(
             task_name: ft.Checkbox(
                 label=controller.TASK_LABELS[task_name],
                 value=True,
+                on_change=self._autosave_task_settings,
             )
             for task_name in UI_TASK_ORDER
         }
@@ -572,14 +578,22 @@ class AssistantDashboard(
             label="启用跨区账号",
             value=False,
             active_color=COLORS["active"],
-            on_change=self._on_cross_region_setting_changed,
+            on_change=self._autosave_task_settings,
+        )
+        self.cross_region_weekly_enabled = ft.Switch(
+            label="启用跨区周常",
+            value=False,
+            disabled=True,
+            active_color=COLORS["active"],
+            on_change=self._autosave_task_settings,
         )
         self.cross_region_task_checks = {
-            task: ft.Checkbox(label=controller.TASK_LABELS[task], value=True)
+            task: ft.Checkbox(label=controller.TASK_LABELS[task], value=True, on_change=self._autosave_task_settings)
             for task in UI_TASK_ORDER
         }
         self.cross_region_heart_role = ft.Dropdown(
             label="跨区同心队身份", value="none", dense=True,
+            on_select=self._autosave_task_settings,
             options=[ft.DropdownOption(key="none", text="未配置"),
                      ft.DropdownOption(key="leader", text="队长"), ft.DropdownOption(key="member", text="成员")],
         )
@@ -603,7 +617,7 @@ class AssistantDashboard(
             ],
             dense=True,
             border_radius=10,
-            on_select=self._on_heart_team_role_selected,
+            on_select=self._autosave_task_settings,
         )
         self.task_settings_message = ft.Text(size=11, color=COLORS["muted"])
         self.log_view = ft.ListView(expand=True, spacing=5, auto_scroll=True, padding=2)

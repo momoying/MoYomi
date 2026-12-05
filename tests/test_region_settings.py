@@ -1,9 +1,11 @@
+import asyncio
 import importlib.util
 import json
 import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import flet as ft
@@ -27,7 +29,7 @@ class RegionSettingsTests(unittest.TestCase):
             settings = dict(DEFAULT_SETTINGS, adb_path=str(root / "adb.exe"), mumu_path=str(root))
             stack.enter_context(patch.object(dashboard_module, "load_ui_settings", return_value=settings))
             stack.enter_context(patch.object(dashboard_module, "discover_running_mumu_instances", return_value=[]))
-            stack.enter_context(patch.object(dashboard_module, "get_serverchan_sendkey", return_value=""))
+            stack.enter_context(patch.object(settings_page, "get_serverchan_sendkey", return_value=""))
             for name in ("_configure_window", "_reload_task_settings_roles", "load_update_result",
                          "refresh_cards", "_refresh_schedule_summary", "append_log", "_safe_update"):
                 stack.enter_context(patch.object(AssistantDashboard, name))
@@ -39,6 +41,7 @@ class RegionSettingsTests(unittest.TestCase):
             self.assertTrue(any(isinstance(row, ft.Text) and row.value == "minitouch>>ADB" for row in rows))
             self.assertEqual(dashboard.touch_method.value, "adb")
             self.assertEqual([option.key for option in dashboard.touch_method.options], ["minitouch", "adb"])
+            self.assertFalse(any(isinstance(row, ft.Button) and row.content == "保存" for row in rows))
             self.assertTrue(any(
                 isinstance(row, ft.Row)
                 and row.controls == [dashboard.same_region_name, dashboard.cross_region_name]
@@ -46,6 +49,31 @@ class RegionSettingsTests(unittest.TestCase):
             ))
             self.assertEqual(dashboard.same_region_name.value, settings["same_region_name"])
             self.assertEqual(dashboard.cross_region_name.value, settings["cross_region_name"])
+            with patch.object(settings_page, "save_ui_settings", side_effect=lambda data: save_ui_settings(data, path)):
+                # 两个区名和 MuMu 实例尚未配置时，仍可独立保存合法字段。
+                dashboard.log_max_lines.value = "250"
+                asyncio.run(dashboard.log_max_lines.on_blur(SimpleNamespace(control=dashboard.log_max_lines)))
+                self.assertEqual(load_ui_settings(path)["log_max_lines"], 250)
+                dashboard.log_max_lines.value = "25"
+                asyncio.run(dashboard.log_max_lines.on_submit(SimpleNamespace(control=dashboard.log_max_lines)))
+                self.assertEqual(load_ui_settings(path)["log_max_lines"], 250)
+                self.assertIsNotNone(dashboard.log_max_lines.error_text)
+                dashboard.log_max_lines.value = "250"
+                dashboard.same_region_name.value = "春之樱"
+                asyncio.run(dashboard.same_region_name.on_blur(SimpleNamespace(control=dashboard.same_region_name)))
+                self.assertEqual(load_ui_settings(path)["same_region_name"], "春之樱")
+                dashboard.wallpaper_opacity.value = 65
+                asyncio.run(dashboard.wallpaper_opacity.on_change_end(None))
+                self.assertEqual(load_ui_settings(path)["wallpaper_opacity"], .65)
+            with patch.object(settings_page, "set_project_sendkey", side_effect=[ValueError(), None]) as save_key:
+                dashboard.serverchan_sendkey.value = "invalid-test-key"
+                asyncio.run(dashboard.serverchan_sendkey.on_blur(None))
+                self.assertIsNotNone(dashboard.serverchan_sendkey.error_text)
+                dashboard.serverchan_sendkey.value = "valid-test-key"
+                asyncio.run(dashboard.serverchan_sendkey.on_submit(None))
+                self.assertIsNone(dashboard.serverchan_sendkey.error_text)
+                self.assertEqual(dashboard.serverchan_sendkey.value, "")
+                save_key.assert_called_with("valid-test-key")
             for same, cross in ((" ", "夏之蝉"), ("春之樱", ""), ("春之樱", "春之樱")):
                 dashboard.same_region_name.value = same
                 dashboard.cross_region_name.value = cross
@@ -61,6 +89,7 @@ class RegionSettingsTests(unittest.TestCase):
             self.assertEqual(loaded["same_region_name"], "春之樱")
             self.assertEqual(loaded["cross_region_name"], "夏之蝉")
             self.assertEqual(loaded["touch_method"], "minitouch")
+            self.assertEqual(loaded["wallpaper_opacity"], .65)
             self.assertIsNone(dashboard.same_region_name.error_text)
             self.assertIsNone(dashboard.cross_region_name.error_text)
             dashboard._set_global_settings_disabled(True)

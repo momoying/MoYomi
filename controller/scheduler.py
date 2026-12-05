@@ -40,18 +40,17 @@ def build_weekly_work_queue(
     shuffle_accounts(account_names)
     queue: list[WorkItem] = []
     for account_name in account_names:
-        system_names = list(daily_state["accounts"][account_name]["systems"])
+        systems = daily_state["accounts"][account_name]["systems"]
+        system_names = list(systems)
         shuffle_systems(system_names)
         for system in system_names:
-            record = weekly_task_record(weekly_state, account_name, system)
-            if weekly_consignment_is_due(record, now):
-                queue.append(
-                    WorkItem(
-                        account_name,
-                        system,
-                        (TaskWork(CONSIGNMENT_HOUSE_TASK, 1),),
+            regions = VALID_REGIONS if cross_region_weekly_is_enabled(systems[system]) else (SAME_REGION,)
+            for region in regions:
+                record = weekly_task_record(weekly_state, account_name, system, region)
+                if weekly_consignment_is_due(record, now):
+                    queue.append(
+                        WorkItem(account_name, system, (TaskWork(CONSIGNMENT_HOUSE_TASK, 1),), region)
                     )
-                )
     return queue
 
 

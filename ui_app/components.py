@@ -49,6 +49,7 @@ class AccountCardView:
         task_mode: str = controller.DAILY_MODE,
         single_task_name: Optional[str] = None,
         on_detection_open: Optional[Callable[[str, str, str], None]] = None,
+        cross_region_weekly_record: Optional[dict[str, Any]] = None,
     ) -> None:
         self.account = account
         self.system = system
@@ -58,6 +59,7 @@ class AccountCardView:
         self.task_views: dict[str, TaskStatusView] = {}
         self.merchant_regions: tuple[str, ...] = ()
         self.merchant_results: dict[str, str | None] = {}
+        self.weekly_results: dict[str, str | None] = {}
 
         task_order = (
             (single_task_name,)
@@ -71,8 +73,15 @@ class AccountCardView:
         for task_name in task_order:
             if task_mode == controller.WEEKLY_MODE:
                 record = system_state[controller.CONSIGNMENT_HOUSE_TASK]
+                records = {controller.SAME_REGION: record}
+                if cross_region_weekly_record is not None:
+                    records[controller.CROSS_REGION] = cross_region_weekly_record
+                self.weekly_results = {
+                    region: None if controller.weekly_consignment_is_due(record, now) else record.get("result")
+                    for region, record in records.items()
+                }
                 enabled = True
-                due_count = int(controller.weekly_consignment_is_due(record, now))
+                due_count = sum(result is None for result in self.weekly_results.values())
                 available = True
             else:
                 enabled = controller.combined_task_is_enabled(system_state, task_name)
@@ -117,12 +126,6 @@ class AccountCardView:
                     completed_warning = system_state[task_name].get("reserve_warning")
                     if completed_warning:
                         completed_detail = completed_warning
-            elif task_name == controller.CONSIGNMENT_HOUSE_TASK:
-                completed_detail = (
-                    "本周购买完成"
-                    if record.get("result") == controller.CONSIGNMENT_PURCHASED
-                    else "本周已购买"
-                )
             task_view = TaskStatusView(
                 task_name,
                 due_count,
@@ -158,6 +161,8 @@ class AccountCardView:
             self.task_views[task_name] = task_view
             if task_name == controller.MERCHANT_TASK and self.merchant_results:
                 self._refresh_merchant_result()
+            if task_name == controller.CONSIGNMENT_HOUSE_TASK:
+                self._refresh_weekly_result()
 
         system_icon = (
             ft.Icons.PHONE_IPHONE_ROUNDED
@@ -283,6 +288,27 @@ class AccountCardView:
             self.merchant_results[region] = result
             self._refresh_merchant_result()
 
+    def _refresh_weekly_result(self) -> None:
+        details = []
+        for region, result in self.weekly_results.items():
+            if result is None:
+                detail = "待执行"
+            elif result == controller.CONSIGNMENT_PURCHASED:
+                detail = "本周购买完成"
+            else:
+                detail = "本周已购买"
+            if len(self.weekly_results) > 1:
+                detail = f"{controller.REGION_STATE_KEYS[region]} · {detail}"
+            details.append(detail)
+        self.task_views[controller.CONSIGNMENT_HOUSE_TASK].set_status(
+            "pending" if None in self.weekly_results.values() else "done",
+            "\n".join(details),
+        )
+
+    def set_weekly_result(self, region: str, result: str) -> None:
+        self.weekly_results[region] = result
+        self._refresh_weekly_result()
+
     def set_phase(self, status: str, text: str) -> None:
         self.status = status
         self.status_text.value = text
@@ -352,7 +378,7 @@ class TaskStatusView:
             ),
             size=10,
             color=COLORS["muted"],
-            max_lines=2 if task_name == controller.MERCHANT_TASK else 1,
+            max_lines=2 if task_name in {controller.MERCHANT_TASK, controller.CONSIGNMENT_HOUSE_TASK} else 1,
             overflow=ft.TextOverflow.ELLIPSIS,
         )
         self.tile = ft.Container(

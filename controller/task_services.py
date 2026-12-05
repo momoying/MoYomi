@@ -152,6 +152,7 @@ def build_services(
         ),
         exit_to_login=switch_module.exit_to_login,
         sign_in=lambda system, region: sign_module.run(system, region=region),
+        sign_in_preferred=sign_module.sign_in_preferred,
         task_runners=task_runners,
         startup_recovery=lambda: recovery_module.recover_to_login(
             switch_module.exit_to_login,

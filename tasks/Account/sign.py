@@ -399,7 +399,16 @@ def _ensure_region(
     target_region: str,
     timeout: float = LOGIN_STEP_WAIT_SECONDS,
 ) -> bool:
-    """确认登录页区服，必要时从已有角色的四张卡中选择。"""
+    return _select_region(system_name, target_region, timeout) is not None
+
+
+def _select_region(
+    system_name: str,
+    target_region: str,
+    timeout: float,
+    alternate_region: Optional[str] = None,
+) -> Optional[str]:
+    """当前区服也有待办时优先保留，否则从角色卡中选择目标区服。"""
     deadline = time.monotonic() + timeout
     last_frame = None
     last_texts: list[str] = []
@@ -408,6 +417,7 @@ def _ensure_region(
     last_card_ocr_attempt = float("-inf")
     last_card_texts: dict[str, list[str]] = {}
     best_selection_score: Optional[float] = None
+    first_login_page_at: Optional[float] = None
     target_name = REGION_NAMES[target_region]
 
     while time.monotonic() < deadline:
@@ -464,9 +474,15 @@ def _ensure_region(
             continue
         if _recognize_enter_game(frame)[0] is None:
             continue
-        if current_region == target_region:
-            print(f"当前区服已确认是{target_name}")
-            return True
+        if current_region is not None and current_region in (target_region, alternate_region):
+            print(f"当前区服已确认是{REGION_NAMES[current_region]}")
+            return current_region
+        if alternate_region is not None and last_switch_click == float("-inf"):
+            now = time.monotonic()
+            if first_login_page_at is None:
+                first_login_page_at = now
+            if now - first_login_page_at < ENTER_GAME_RETRY_SECONDS:
+                continue
 
         current_name = REGION_NAMES.get(current_region) or "、".join(last_texts) or "未读到区名"
         print(f"当前区服识别结果为{current_name}，目标为{target_name}，点击切换")
@@ -481,7 +497,7 @@ def _ensure_region(
         f"选择区域最高分 {_score_text(best_selection_score)}"
     )
     _report_timeout(f"wait_region_{target_region}", last_frame)
-    return False
+    return None
 
 
 def _wait_and_enter_game(
@@ -583,54 +599,70 @@ def _wait_for_courtyard(timeout: float = LOGIN_STEP_WAIT_SECONDS) -> bool:
 
 def run(system: str = "IOS", region: str = "same") -> bool:
     """校验系统和区服 → 登录并选择系统 → 确认目标区服 → 进入游戏。"""
+    return _sign_in(system, region) is not None
+
+
+def sign_in_preferred(system: str, region: str, alternate_region: str) -> Optional[str]:
+    """两区都有任务时，优先登录当前区服并返回实际登录的区服。"""
+    normalized_alternate = normalize_region(alternate_region)
+    if normalized_alternate is None:
+        report_failure(f"不支持的区服 {alternate_region!r}")
+        return None
+    return _sign_in(system, region, normalized_alternate)
+
+
+def _sign_in(system: str, region: str, alternate_region: Optional[str] = None) -> Optional[str]:
     LOGGER.set_stage("校验登录参数")
     # 1. 校验参数后才操作模拟器，避免在错误系统或区服执行后续任务。
     normalized_system = normalize_system(system)
     if normalized_system is None:
         print(f"[ERROR] 不支持的系统 {system!r}，仅支持 {VALID_SYSTEMS}")
-        return False
+        return None
     normalized_region = normalize_region(region)
     if normalized_region is None:
         print(f"[ERROR] 不支持的区服 {region!r}，仅支持 {VALID_REGIONS}")
-        return False
-    if not REGION_NAMES[normalized_region]:
-        label = "同区" if normalized_region == "same" else "跨区"
-        reason = f"请先在全局设置中填写{label}区名，保存后重启程序"
-        print(f"[ERROR] {reason}")
-        report_failure(reason)
-        return False
+        return None
+    for target in (normalized_region, alternate_region):
+        if target is not None and not REGION_NAMES[target]:
+            label = "同区" if target == "same" else "跨区"
+            reason = f"请先在全局设置中填写{label}区名，保存后重启程序"
+            print(f"[ERROR] {reason}")
+            report_failure(reason)
+            return None
 
     utils.connect_to_mumu()
-    print(
-        f"开始登录当前账号的 {normalized_system} 系统 / "
-        f"{REGION_NAMES[normalized_region]}"
-    )
+    region_label = REGION_NAMES[normalized_region]
+    if alternate_region is not None:
+        region_label = f"{region_label} 或 {REGION_NAMES[alternate_region]}"
+    print(f"开始登录当前账号的 {normalized_system} 系统 / {region_label}")
     template_name = normalized_system.lower()
     # 2. 处理登录弹窗并选择系统；每一步失败立即停止后续点击。
     LOGGER.set_stage("登录及系统选择")
     if not _wait_and_select_system(template_name, LOGIN_STEP_WAIT_SECONDS):
-        return False
+        return None
     # 3. OCR 确认区服，必要时切换角色卡；不能仅凭卡片位置判断。
     LOGGER.set_stage("确认区服")
-    if not _ensure_region(
-        template_name,
-        normalized_region,
-        LOGIN_STEP_WAIT_SECONDS,
-    ):
-        return False
+    if alternate_region is None:
+        if not _ensure_region(template_name, normalized_region, LOGIN_STEP_WAIT_SECONDS):
+            return None
+        selected_region = normalized_region
+    else:
+        selected_region = _select_region(template_name, normalized_region, LOGIN_STEP_WAIT_SECONDS, alternate_region)
+        if selected_region is None:
+            return None
     # 4. 点击进入游戏，处理登录后的弹窗并确认庭院就绪。
     LOGGER.set_stage("进入游戏")
-    if not _wait_and_enter_game(template_name, LOGIN_STEP_WAIT_SECONDS, target_region=normalized_region):
-        return False
+    if not _wait_and_enter_game(template_name, LOGIN_STEP_WAIT_SECONDS, target_region=selected_region):
+        return None
     LOGGER.set_stage("等待庭院")
     if not _wait_for_courtyard():
-        return False
+        return None
 
     print(
         f"当前账号的 {normalized_system} 系统 / "
-        f"{REGION_NAMES[normalized_region]}已进入庭院"
+        f"{REGION_NAMES[selected_region]}已进入庭院"
     )
-    return True
+    return selected_region
 
 if __name__ == "__main__":
     try:

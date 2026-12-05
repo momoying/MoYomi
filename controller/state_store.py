@@ -54,6 +54,7 @@ def _empty_system_state() -> dict[str, Any]:
         "latest_task_completed_at": None,
         "task_enabled": dict(DEFAULT_TASK_ENABLED),
         "cross_region_enabled": False,
+        "cross_region_weekly_enabled": False,
         "cross_region_task_enabled": {task: task in CROSS_REGION_TASKS for task in TASK_ORDER},
     }
 
@@ -276,6 +277,10 @@ def cross_region_is_enabled(system_state: dict[str, Any]) -> bool:
     return system_state.get("cross_region_enabled") is True
 
 
+def cross_region_weekly_is_enabled(system_state: dict[str, Any]) -> bool:
+    return cross_region_is_enabled(system_state) and system_state.get("cross_region_weekly_enabled") is True
+
+
 def cross_region_task_is_enabled(system_state: dict[str, Any], task_name: str) -> bool:
     if task_name not in TASK_ORDER:
         return False
@@ -410,6 +415,7 @@ def _normalize_system_state(raw: Any) -> dict[str, Any]:
         for task_name in TASK_ORDER
     }
     state["cross_region_enabled"] = raw.get("cross_region_enabled") is True
+    state["cross_region_weekly_enabled"] = raw.get("cross_region_weekly_enabled") is True
     state["cross_region_task_enabled"] = {task: cross_region_task_is_enabled(raw, task) for task in TASK_ORDER}
     if isinstance(raw.get("cross_region_tasks"), dict):
         state["cross_region_tasks"] = _normalize_system_state(raw["cross_region_tasks"])
@@ -472,33 +478,29 @@ def save_state(state: dict[str, Any], path: Path = STATUS_PATH) -> None:
 
 
 def _empty_weekly_system_state() -> dict[str, Any]:
-    return {
-        CONSIGNMENT_HOUSE_TASK: {
-            "completed_at": None,
-            "result": None,
-        }
-    }
+    return _normalize_weekly_system_state({})
 
 
 def _normalize_weekly_system_state(raw: Any) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
-    record = raw.get(CONSIGNMENT_HOUSE_TASK)
+    return {
+        CONSIGNMENT_HOUSE_TASK: _normalize_weekly_record(raw.get(CONSIGNMENT_HOUSE_TASK)),
+        "cross_region": _normalize_weekly_record(raw.get("cross_region")),
+    }
+
+
+def _normalize_weekly_record(record: Any) -> dict[str, Any]:
     record = record if isinstance(record, dict) else {}
     completed_at = _normalize_timestamp(record.get("completed_at"))
     result = record.get("result")
-    if result not in {
+    if result not in (
         CONSIGNMENT_ALREADY_PURCHASED,
         CONSIGNMENT_PURCHASED,
-    }:
+    ):
         result = None
         # 只有明确的购买结果才允许完成时间阻止再次检查。
         completed_at = None
-    return {
-        CONSIGNMENT_HOUSE_TASK: {
-            "completed_at": completed_at,
-            "result": result,
-        }
-    }
+    return {"completed_at": completed_at, "result": result}
 
 
 def load_weekly_state(
@@ -554,10 +556,10 @@ def weekly_task_record(
     weekly_state: dict[str, Any],
     account_name: str,
     system: str,
+    region: str = SAME_REGION,
 ) -> dict[str, Any]:
-    return weekly_state["accounts"][account_name]["systems"][system][
-        CONSIGNMENT_HOUSE_TASK
-    ]
+    record_key = "cross_region" if region == CROSS_REGION else CONSIGNMENT_HOUSE_TASK
+    return weekly_state["accounts"][account_name]["systems"][system][record_key]
 
 
 def record_task_completion(

@@ -1,3 +1,4 @@
+import asyncio
 from copy import deepcopy
 from datetime import datetime
 import json
@@ -73,6 +74,7 @@ class CustomChoicesTests(TestCase):
         ui.task_settings_role = ft.Dropdown(value=json.dumps(['a', 'IOS']))
         ui.task_settings_checks = {task: ft.Checkbox() for task in controller.TASK_ORDER}
         ui.cross_region_enabled = ft.Switch()
+        ui.cross_region_weekly_enabled = ft.Switch()
         ui.cross_region_task_checks = {task: ft.Checkbox() for task in controller.TASK_ORDER}
         ui.cross_region_heart_role = ft.Dropdown(value='none')
         ui.cross_region_tasks_control = ft.Column()
@@ -81,16 +83,19 @@ class CustomChoicesTests(TestCase):
         ui._safe_update = ui.refresh_cards = Mock()
         ui._apply_task_settings_selection()
         self.assertFalse(ui.cross_region_tasks_control.visible)
-        ui.cross_region_enabled.value = True
-        ui._on_cross_region_setting_changed()
-        self.assertTrue(ui.cross_region_tasks_control.visible)
-        ui.cross_region_task_checks['liked'].value = False
-        ui.cross_region_task_checks[controller.BOUNTY_TASK].value = True
+        self.assertTrue(ui.cross_region_weekly_enabled.disabled)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'accounts.json'
             controller.save_state(state, path)
             with patch.object(controller, 'STATUS_PATH', path):
-                self.assertTrue(ui.save_task_settings())
+                ui.cross_region_enabled.value = True
+                asyncio.run(ui._autosave_task_settings())
+                self.assertTrue(ui.cross_region_tasks_control.visible)
+                self.assertFalse(ui.cross_region_weekly_enabled.disabled)
+                ui.cross_region_weekly_enabled.value = True
+                ui.cross_region_task_checks['liked'].value = False
+                ui.cross_region_task_checks[controller.BOUNTY_TASK].value = True
+                asyncio.run(ui._autosave_task_settings())
             loaded, _ = controller.load_state(path)
             choices = loaded['accounts']['a']['systems']['IOS']['cross_region_task_enabled']
             self.assertFalse(choices['liked'])
@@ -101,9 +106,11 @@ class CustomChoicesTests(TestCase):
         ui.task_settings_role.value = json.dumps(['b', 'IOS'])
         ui._apply_task_settings_selection()
         self.assertFalse(ui.cross_region_tasks_control.visible)
+        self.assertFalse(ui.cross_region_weekly_enabled.value)
         ui.task_settings_role.value = json.dumps(['a', 'IOS'])
         ui._apply_task_settings_selection()
         self.assertTrue(ui.cross_region_tasks_control.visible)
+        self.assertTrue(ui.cross_region_weekly_enabled.value)
         self.assertFalse(ui.cross_region_task_checks['liked'].value)
         queue = controller.build_work_queue(loaded, datetime.fromisoformat('2026-11-11T12:00:00+08:00'))
         self.assertEqual([(item.account_name, item.system, item.region, [t.task_name for t in item.tasks]) for item in queue],

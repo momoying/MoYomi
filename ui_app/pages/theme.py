@@ -42,19 +42,7 @@ class ThemePageMixin:
                             icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
                             on_click=self.clear_wallpaper,
                         ),
-                        ft.Row(
-                            [
-                                self.wallpaper_message,
-                                ft.Button(
-                                    content="保存壁纸设置",
-                                    icon=ft.Icons.SAVE_ROUNDED,
-                                    bgcolor=COLORS["active"],
-                                    color="#07111F",
-                                    on_click=self.save_wallpaper_settings,
-                                ),
-                            ],
-                            spacing=10,
-                        ),
+                        self.wallpaper_message,
                     ],
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 ),
@@ -150,18 +138,6 @@ class ThemePageMixin:
         self.tool_start_button.bgcolor = COLORS["active"]
 
 
-    def _sync_wallpaper_preview_settings(self) -> None:
-        self.settings.update(
-            {
-                "wallpaper_path": str(self.wallpaper_path_field.value or ""),
-                "wallpaper_opacity": float(self.wallpaper_opacity.value or 0) / 100.0,
-                "wallpaper_blur": float(self.wallpaper_blur.value or 0),
-                "wallpaper_fit": str(self.wallpaper_fit.value or "cover"),
-                "monet_enabled": bool(self.monet_enabled.value),
-            }
-        )
-
-
     def _rebuild_theme_layout(self) -> None:
         if not self.page.controls:
             return
@@ -184,21 +160,9 @@ class ThemePageMixin:
         if not selected or not selected[0].path:
             return
         self.wallpaper_path_field.value = selected[0].path
-        self.wallpaper_message.value = "预览中，保存后保留"
-        self.wallpaper_message.color = COLORS["warning"]
-        if self.monet_enabled.value:
-            try:
-                palette = extract_monet_palette(selected[0].path)
-                self.settings["monet_palette"] = palette
-                self._monet_palette_path = selected[0].path
-                self._apply_monet_palette(palette)
-                self._refresh_monet_palette_preview()
-            except (OSError, ValueError) as exc:
-                self.wallpaper_message.value = f"取色失败：{exc}"
-                self.wallpaper_message.color = COLORS["error"]
-        self._sync_wallpaper_preview_settings()
-        self._rebuild_theme_layout()
-        self.preview_wallpaper_settings()
+        if not self.save_wallpaper_settings():
+            self.wallpaper_path_field.value = self.settings["wallpaper_path"]
+            self._safe_update()
 
 
     def preview_wallpaper_settings(self, _event: Any = None) -> None:
@@ -216,42 +180,15 @@ class ThemePageMixin:
         self._safe_update()
 
 
-    def _on_monet_changed(self, _event: Any = None) -> None:
-        path = str(self.wallpaper_path_field.value or "")
-        if self.monet_enabled.value and path and Path(path).is_file():
-            try:
-                palette = (
-                    dict(self.settings.get("monet_palette", {}))
-                    if self._monet_palette_path == path
-                    else extract_monet_palette(path)
-                )
-                self.settings["monet_palette"] = palette
-                self._monet_palette_path = path
-                self._apply_monet_palette(palette)
-                self._refresh_monet_palette_preview()
-                self.wallpaper_message.value = "已自动从壁纸取色"
-                self.wallpaper_message.color = COLORS["done"]
-            except (OSError, ValueError) as exc:
-                self.wallpaper_message.value = f"取色失败：{exc}"
-                self.wallpaper_message.color = COLORS["error"]
-        elif not self.monet_enabled.value:
-            self.settings["monet_palette"] = {}
-            self._monet_palette_path = ""
-            self._apply_default_palette()
-            self._refresh_monet_palette_preview()
-        self._sync_wallpaper_preview_settings()
-        self._rebuild_theme_layout()
-        self.preview_wallpaper_settings()
+    async def _autosave_wallpaper_settings(self, _event: Any = None) -> None:
+        self.save_wallpaper_settings()
 
 
-    def clear_wallpaper(self, _event: Any = None) -> None:
+    async def clear_wallpaper(self, _event: Any = None) -> None:
         self.wallpaper_path_field.value = ""
-        self.settings["monet_palette"] = {}
-        self._monet_palette_path = ""
-        self._refresh_monet_palette_preview()
-        self.wallpaper_message.value = "壁纸已从预览移除，点击保存后生效"
-        self.wallpaper_message.color = COLORS["warning"]
-        self.preview_wallpaper_settings()
+        if not self.save_wallpaper_settings():
+            self.wallpaper_path_field.value = self.settings["wallpaper_path"]
+            self._safe_update()
 
 
     def save_wallpaper_settings(self, _event: Any = None) -> bool:
@@ -274,31 +211,30 @@ class ThemePageMixin:
                 self.wallpaper_message.color = COLORS["error"]
                 self._safe_update()
                 return False
-        self.settings.update(
-            {
+        palette_changed = palette != self.settings.get("monet_palette", {})
+        try:
+            self._save_ui_changes({
                 "wallpaper_path": path,
                 "wallpaper_opacity": float(self.wallpaper_opacity.value or 0) / 100.0,
                 "wallpaper_blur": float(self.wallpaper_blur.value or 0),
                 "wallpaper_fit": str(self.wallpaper_fit.value or "cover"),
                 "monet_enabled": bool(self.monet_enabled.value),
                 "monet_palette": palette,
-            }
-        )
-        try:
-            save_ui_settings(self.settings)
+            })
         except OSError as exc:
             self.wallpaper_message.value = f"保存失败：{exc}"
             self.wallpaper_message.color = COLORS["error"]
             self._safe_update()
             return False
-        if palette:
-            self._apply_monet_palette(palette)
-        else:
-            self._apply_default_palette()
-        self._refresh_monet_palette_preview()
-        self._rebuild_theme_layout()
-        self.preview_wallpaper_settings()
+        self._monet_palette_path = path if palette else ""
+        if palette_changed:
+            if palette:
+                self._apply_monet_palette(palette)
+            else:
+                self._apply_default_palette()
+            self._refresh_monet_palette_preview()
+            self._rebuild_theme_layout()
         self.wallpaper_message.value = "已保存"
         self.wallpaper_message.color = COLORS["done"]
-        self._safe_update()
+        self.preview_wallpaper_settings()
         return True

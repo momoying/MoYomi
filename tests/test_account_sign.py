@@ -12,6 +12,26 @@ from tasks.Account import sign
 
 
 class AccountSignTests(unittest.TestCase):
+    def test_preferred_login_enters_current_region_without_switching(self):
+        for region in ("same", "cross"):
+            with (
+                self.subTest(region=region),
+                patch.dict(sign.REGION_NAMES, {"same": "测试同区", "cross": "测试跨区"}),
+                patch.object(sign.utils, "connect_to_mumu"),
+                patch.object(sign, "_wait_and_select_system", return_value=True),
+                patch.object(sign, "_take_frame", return_value=object()),
+                patch.object(sign, "_match", return_value=(None, None)),
+                patch.object(sign, "_recognize_current_region", return_value=(region, [])),
+                patch.object(sign, "_recognize_enter_game", return_value=(1.0, [])),
+                patch.object(sign, "_click_region") as click,
+                patch.object(sign, "_wait_and_enter_game", return_value=True) as enter,
+                patch.object(sign, "_wait_for_courtyard", return_value=True),
+                patch.object(sign, "print"),
+            ):
+                self.assertEqual(sign.sign_in_preferred("IOS", "same", "cross"), region)
+                enter.assert_called_once_with("ios", sign.LOGIN_STEP_WAIT_SECONDS, target_region=region)
+                click.assert_not_called()
+
     def test_system_selection_takes_priority_over_login(self):
         rect = (500, 350, 570, 410)
         for system in ("ios", "android"):

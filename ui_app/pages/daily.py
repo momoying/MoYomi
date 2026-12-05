@@ -215,8 +215,11 @@ class DailyPageMixin:
         if self.single_task_mode and self.single_task_name is None:
             active_accounts = {}
         for account, account_state in active_accounts.items():
-            for system in account_state["systems"]:
+            for system, daily_system in account_state["systems"].items():
                 system_state = state["accounts"][account]["systems"][system]
+                cross_weekly_record = None
+                if self.task_mode == controller.WEEKLY_MODE and controller.cross_region_weekly_is_enabled(daily_system):
+                    cross_weekly_record = controller.weekly_task_record(state, account, system, controller.CROSS_REGION)
                 card = AccountCardView(
                     account,
                     system,
@@ -227,6 +230,7 @@ class DailyPageMixin:
                         self.single_task_name if self.single_task_mode else None
                     ),
                     on_detection_open=self._show_detection_dialog,
+                    cross_region_weekly_record=cross_weekly_record,
                 )
                 self.cards[(account, system)] = card
                 self.cards_grid.controls.append(card.control)
@@ -603,11 +607,8 @@ class DailyPageMixin:
 
     def _on_hide_unavailable_changed(self, _event: Any = None) -> None:
         self._apply_task_visibility()
-        self.settings["hide_unavailable_tasks"] = bool(
-            self.hide_unavailable_tasks.value
-        )
         try:
-            save_ui_settings(self.settings)
+            self._save_ui_changes({"hide_unavailable_tasks": bool(self.hide_unavailable_tasks.value)})
         except OSError as exc:
             self.append_log("ERROR", f"保存任务显示设置失败：{exc}")
         self._safe_update()
@@ -1020,7 +1021,8 @@ class DailyPageMixin:
 
         if event_type == "queue_built":
             queue = event.get("queue", [])
-            self._append_log_now("INFO", f"待执行队列共 {len(queue)} 个账号/系统")
+            unit = "个账号/系统/区服组合" if event.get("task_mode") == controller.WEEKLY_MODE else "个账号/系统"
+            self._append_log_now("INFO", f"待执行队列共 {len(queue)} {unit}")
         elif event_type == "account_started" and card is not None:
             self.current_key = key
             card.set_phase("active", "正在切换账号")
@@ -1035,6 +1037,9 @@ class DailyPageMixin:
                 battle_index = event.get("battle_index", run_index)
                 battle_target = event.get("battle_target", run_count)
                 detail = f"第 {battle_index}/{battle_target} 场"
+            elif task_name == controller.CONSIGNMENT_HOUSE_TASK and len(card.weekly_results) > 1:
+                region = event.get("region", controller.SAME_REGION)
+                detail = f"{controller.REGION_STATE_KEYS[region]} · {detail}"
             elif run_count > 1:
                 detail += f" · {run_index}/{run_count}"
             card.task_views[task_name].set_status("active", detail)
@@ -1058,6 +1063,8 @@ class DailyPageMixin:
             task_name = event["task"]
             if task_name == controller.MERCHANT_TASK:
                 card.set_merchant_result(event.get("region", controller.SAME_REGION), event.get("result"))
+            elif task_name == controller.CONSIGNMENT_HOUSE_TASK:
+                card.set_weekly_result(event.get("region", controller.SAME_REGION), event["result"])
             else:
                 warning = event.get("warning")
                 default_detail = "已完成" if task_name == controller.COOP_REWARD_TASK else "本轮已完成"

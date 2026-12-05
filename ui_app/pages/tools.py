@@ -759,9 +759,8 @@ class ToolsPageMixin:
     def _apply_secret_attempts(self, remaining: int) -> None:
         remaining = max(0, int(remaining))
         self.secret_attempts_field.value = str(remaining)
-        self.settings["secret_battle_attempts"] = remaining
         try:
-            save_ui_settings(self.settings)
+            self._save_ui_changes({"secret_battle_attempts": remaining})
         except OSError as exc:
             self._append_tool_log_now("ERROR", f"保存剩余协战次数失败：{exc}")
 
