@@ -63,6 +63,11 @@ class SignAssets(TaskAssets):
     # 庭院探索灯笼
     I_MAIN = StartupAssets.I_MAIN
 
+    # 关联手机引导的前往绑定按钮
+    I_PHONE_BIND = RecoveryAssets.I_PHONE_BIND
+    # 绑定界面内的取消按钮
+    I_PHONE_BIND_CANCEL = RecoveryAssets.I_PHONE_BIND_CANCEL
+
     # 进入游戏文字点击区域
     C_ENTER_GAME_CLICK = ClickAsset(area=(555, 570, 725, 625), name='enter_game_click_region')
 

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
-from module.assets import CommonUIAssets
+from module.assets import CommonUIAssets, RecoveryAssets
 from module.base.assets import ClickAsset, ImageAsset, TaskAssets
 
 
@@ -80,7 +81,26 @@ class MailAssets(TaskAssets):
         name='illustration_cancel',
     )
 
-    # 关闭按钮
+    # 星韵共谱启用提示的取消按钮
+    I_STAR_CANCEL = ImageAsset(
+        file=RES_DIR / "star_cancel.png",
+        region=((405, 380), (645, 492)),
+        threshold=0.90,
+        name='star_cancel',
+    )
+
+    # 奖励弹窗的粉色关闭按钮，在屏幕右上四分之一内搜索。
+    I_CLOSE_PINK = replace(RecoveryAssets.I_CLOSE_PINK, region=((640, 0), (1280, 360)))
+
+    # 邮箱标题，用于核对邮箱关闭键所属页面
+    I_MAILBOX_TITLE = ImageAsset(
+        file=RES_DIR / "mailbox_title.png",
+        region=((595, 53), (690, 105)),
+        threshold=0.86,
+        name='mailbox_title',
+    )
+
+    # 邮箱本体关闭按钮，必须和邮箱标题一起识别。
     I_CLOSE = ImageAsset(
         file=RES_DIR / "close.png",
         region=((1080, 20), (1270, 210)),

@@ -61,6 +61,7 @@ OCR_MIN_CONFIDENCE = 0.60
 OCR_SCALE = 3
 LOGIN_STEP_WAIT_SECONDS = 30.0
 LOGIN_ACTION_DELAY_SECONDS = 1.0
+PHONE_BIND_WAIT_SECONDS = 15.0
 ENTER_GAME_RETRY_SECONDS = 3.0
 ENTER_GAME_DISAPPEAR_CONFIRM_FRAMES = 2
 LOGIN_POPUP_CLOSE_TEMPLATES = ("close_pink", "close_red", "sign_in_close")
@@ -112,13 +113,14 @@ def _get_ocr_engine():
 
 def _match(frame, name: str) -> Tuple[Optional[float], Optional[Rect]]:
     top_left, bottom_right = REGIONS[name]
+    threshold = ASSETS.MATCH_THRESHOLDS[name]
     score, rect = DEVICE.match(
         top_left,
         bottom_right,
         TEMPLATES[name],
         frame=frame,
     )
-    if score is None or rect is None or score < MATCH_THRESHOLD:
+    if score is None or rect is None or score < threshold:
         return score, None
     if name == "login":
         # 弹窗后面的登录按钮即使变暗，也可能被相关性匹配判为满分。
@@ -131,7 +133,7 @@ def _match(frame, name: str) -> Tuple[Optional[float], Optional[Rect]]:
         name,
         name,
         score,
-        MATCH_THRESHOLD,
+        threshold,
         rect,
         search_region=(top_left[0], top_left[1], bottom_right[0], bottom_right[1]),
     )
@@ -571,12 +573,42 @@ def _wait_for_courtyard(timeout: float = LOGIN_STEP_WAIT_SECONDS) -> bool:
     deadline = time.monotonic() + timeout
     last_frame = None
     courtyard_seen = False
+    phone_deadline = None
+    cancel_clicked = False
     while time.monotonic() < deadline:
         frame = _take_frame()
         if frame is None:
             courtyard_seen = False
             continue
         last_frame = frame
+
+        _, cancel_rect = _match(frame, "phone_bind_cancel")
+        _, bind_rect = _match(frame, "phone_bind")
+        if phone_deadline is not None:
+            if time.monotonic() >= phone_deadline:
+                break
+            if cancel_rect is not None:
+                _click_region(cancel_rect, "取消手机绑定")
+                cancel_clicked = True
+                time.sleep(LOGIN_ACTION_DELAY_SECONDS)
+                continue
+            if not cancel_clicked or bind_rect is not None:
+                continue
+            phone_deadline = None
+            cancel_clicked = False
+            LOGGER.set_stage("等待庭院")
+        elif cancel_rect is not None or bind_rect is not None:
+            phone_deadline = time.monotonic() + PHONE_BIND_WAIT_SECONDS
+            deadline = max(deadline, phone_deadline + 2 * SCREENSHOT_INTERVAL)
+            courtyard_seen = False
+            LOGGER.set_stage("关闭手机绑定提示")
+            if cancel_rect is not None:
+                _click_region(cancel_rect, "取消手机绑定")
+                cancel_clicked = True
+            else:
+                _click_region(bind_rect, "前往绑定")
+            time.sleep(LOGIN_ACTION_DELAY_SECONDS)
+            continue
 
         popup_matches = (_match(frame, name) for name in LOGIN_POPUP_CLOSE_TEMPLATES)
         close = max((match for match in popup_matches if match[1] is not None), default=None)
@@ -592,8 +624,13 @@ def _wait_for_courtyard(timeout: float = LOGIN_STEP_WAIT_SECONDS) -> bool:
         else:
             courtyard_seen = True
 
-    print(f"[ERROR] 进入游戏后等待庭院超过 {timeout:.0f} 秒")
-    _report_timeout("wait_courtyard", last_frame)
+    if phone_deadline is not None:
+        reason = "未确认手机绑定窗口已取消" if cancel_clicked else "点击前往绑定后未识别到取消按钮"
+        print(f"[ERROR] {reason}")
+        _report_timeout("phone_bind_cancel", last_frame)
+    else:
+        print("[ERROR] 进入游戏后等待庭院超时")
+        _report_timeout("wait_courtyard", last_frame)
     return False
 
 

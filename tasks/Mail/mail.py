@@ -42,13 +42,13 @@ utils.config["screenshot_speed"] = SCREENSHOT_INTERVAL
 MAIN_WAIT_SECONDS = 10.0
 MAIL_PAGE_WAIT_SECONDS = 10.0
 CONFIRM_WAIT_SECONDS = 10.0
-REWARD_WAIT_SECONDS = 10.0
 ACTION_CONFIRM_SECONDS = 12.0
-RETURN_WAIT_SECONDS = 10.0
+RETURN_WAIT_SECONDS = 30.0
 CONFIRM_RETRY_SECONDS = 2.0
 REWARD_READY_SECONDS = 2.0
 REWARD_RETRY_SECONDS = 3.0
-ILLUSTRATION_RECOVERY_SECONDS = 10.0
+EXIT_RETRY_SECONDS = 1.0
+RECOVERY_UNKNOWN_GRACE_SECONDS = 2.0
 
 # 奖励板位于屏幕中央；每次随机选择一侧，只点击一边。
 
@@ -98,8 +98,6 @@ def _click_rect(rect: Rect, label: str) -> None:
 def _wait_for_any(
     names: Iterable[str],
     timeout: float,
-    *,
-    cancel_reward_prompt: bool = False,
 ) -> Tuple[Optional[object], Optional[str], Optional[Rect], Optional[float]]:
     names = tuple(names)
     deadline = time.monotonic() + timeout
@@ -111,8 +109,6 @@ def _wait_for_any(
         if frame is None:
             continue
         last_frame = frame
-        if cancel_reward_prompt and _cancel_mail_reward_prompt(frame, deadline):
-            continue
         for name in names:
             score, rect = _match(frame, name)
             if score is not None and (
@@ -194,54 +190,8 @@ def _wait_for_mail_state() -> Tuple[Optional[str], Optional[Rect]]:
     return None, None
 
 
-def _cancel_mail_reward_prompt(frame, deadline: float) -> bool:
-    score, cancel_rect = _match(frame, "illustration_cancel")
-    if cancel_rect is None or time.monotonic() >= deadline:
-        return False
-    LOGGER.info("奖励启用提示", f"识别到取消按钮，匹配分数 {score:.3f}")
-    _click_rect(cancel_rect, "邮件奖励启用/取消")
-    time.sleep(min(SCREENSHOT_INTERVAL, max(0.0, deadline - time.monotonic())))
-    return True
-
-
-def _finish_claim_reward() -> bool:
-    """同帧优先处理启用提示，再关闭奖励并确认返回邮箱。"""
-    deadline = time.monotonic() + REWARD_WAIT_SECONDS
-    reward_seen = False
-    prompt_cancelled = False
-    next_reward_click = None
-
-    while time.monotonic() < deadline:
-        frame = _take_frame()
-        if frame is None:
-            continue
-        if _cancel_mail_reward_prompt(frame, deadline):
-            prompt_cancelled = True
-            continue
-
-        score, reward_rect = _match(frame, "reward")
-        if reward_rect is not None:
-            now = time.monotonic()
-            if not reward_seen:
-                LOGGER.info("领取奖励", f"识别到获得奖励，匹配分数 {score:.3f}")
-                reward_seen = True
-                next_reward_click = now + REWARD_READY_SECONDS
-            if next_reward_click <= now < deadline:
-                side, area = random.choice(tuple(REWARD_BLANK_AREAS.items()))
-                _click_rect(area, f"获得奖励{side}空白区域")
-                next_reward_click = time.monotonic() + REWARD_RETRY_SECONDS
-            continue
-
-        if (reward_seen or prompt_cancelled) and _match(frame, "close")[1] is not None:
-            # 只有启用提示出现时，也要确认一键领取已失效再认定附件领完。
-            if reward_seen or _match(frame, "claim_all")[1] is None:
-                return True
-
-    LOGGER.error("领取奖励", f"{REWARD_WAIT_SECONDS:.0f} 秒内未确认邮箱奖励处理完成")
-    return False
-
-
 def _claim_mail() -> bool:
+    """处理邮箱当前操作，直到返回庭院。"""
     _, action, action_rect, score = _wait_for_any(
         ("claim_all", "mark_all_read"),
         MAIL_PAGE_WAIT_SECONDS,
@@ -254,10 +204,9 @@ def _claim_mail() -> bool:
             f"邮箱没有可领取附件，识别到一键已读，匹配分数 {score:.3f}",
         )
         # 点击后按钮可能仍保留在页面上，不能以“模板消失”作为成功条件。
-        # 后续统一识别右上角关闭按钮并退出邮箱。
         _click_rect(action_rect, "一键已读")
         LOGGER.info("一键已读", "已点击一键已读，准备识别退出键")
-        return True
+        return _close_mailbox()
 
     claim_rect = action_rect
     LOGGER.info("一键领取", f"识别到可用的一键领取，匹配分数 {score:.3f}，只点击一次")
@@ -280,25 +229,94 @@ def _claim_mail() -> bool:
     ):
         return False
 
-    LOGGER.info("领取奖励", "领取处理中，等待获得奖励界面")
-    LOGGER.set_stage("领取奖励")
-    return _finish_claim_reward()
+    return _close_mailbox(expect_reward=True)
 
 
-def _close_mailbox() -> bool:
-    LOGGER.set_stage("退出邮箱")
-    deadline = time.monotonic() + MAIL_PAGE_WAIT_SECONDS
-    _, _, close_rect, score = _wait_for_any(("close",), MAIL_PAGE_WAIT_SECONDS, cancel_reward_prompt=True)
-    remaining = deadline - time.monotonic()
-    if close_rect is None or remaining <= 0:
-        return False
-    LOGGER.info("退出邮箱", f"识别到邮箱关闭按钮，匹配分数 {score:.3f}")
-    if not _click_until_disappears(
-        "close", "退出邮箱", close_rect, min(ACTION_CONFIRM_SECONDS, remaining),
-    ):
-        return False
-    _, name, _, _ = _wait_for_any(("main",), RETURN_WAIT_SECONDS, cancel_reward_prompt=True)
-    return name == "main"
+def _mail_exit_state(frame) -> Tuple[str, Optional[Rect]]:
+    # 背景邮箱的关闭键在遮罩下也可能满分，先在同一帧找前景操作。
+    for name in ("star_cancel", "illustration_cancel", "close_pink", "reward"):
+        _, rect = _match(frame, name)
+        if rect is not None:
+            return name, rect
+    if _match(frame, "mailbox_title")[1] is not None:
+        return "close", _match(frame, "close")[1]
+    if _match(frame, "main")[1] is not None:
+        return "main", None
+    return "unknown", None
+
+
+def _close_mailbox(
+    *,
+    expect_reward: bool = False,
+    stop_event=None,
+    fallback: Optional[Callable[[Any], Any]] = None,
+) -> Any:
+    LOGGER.set_stage("领取奖励并退出邮箱" if expect_reward else "退出邮箱")
+    deadline = time.monotonic() + RETURN_WAIT_SECONDS
+    previous = None
+    ready_at = deadline
+    claim_result = None
+    labels = {
+        "star_cancel": "邮件奖励启用/取消",
+        "illustration_cancel": "邮件奖励启用/取消",
+        "close_pink": "关闭邮件奖励弹窗",
+        "close": "退出邮箱",
+    }
+
+    while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        frame = _take_frame()
+        if frame is None:
+            previous = None
+            continue
+        state, rect = _mail_exit_state(frame)
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if stop_event is not None and stop_event.is_set():
+            return False
+
+        if state == "main" and previous == "main":
+            if not expect_reward or claim_result is not None:
+                return True
+
+        if state != previous:
+            delay = {
+                "reward": REWARD_READY_SECONDS,
+                "close": SCREENSHOT_INTERVAL,
+                "unknown": RECOVERY_UNKNOWN_GRACE_SECONDS,
+            }.get(state, 0.0)
+            ready_at = now + delay
+            previous = state
+        if now < ready_at:
+            continue
+        if state == "unknown" and fallback is not None:
+            return fallback(stop_event)
+        if rect is None:
+            continue
+
+        if state == "close":
+            if expect_reward and claim_result != "reward":
+                # 只有启用提示时，还要确认一键领取已失效。
+                if claim_result is None or _match(frame, "claim_all")[1] is not None:
+                    continue
+        elif state == "reward":
+            side, area = random.choice(tuple(REWARD_BLANK_AREAS.items()))
+            _click_rect(area, f"获得奖励{side}空白区域")
+            claim_result = "reward"
+            ready_at = time.monotonic() + REWARD_RETRY_SECONDS
+            continue
+        elif state == "close_pink":
+            claim_result = "reward"
+        elif claim_result is None:
+            claim_result = "prompt"
+
+        _click_rect(rect, labels[state])
+        ready_at = time.monotonic() + EXIT_RETRY_SECONDS
+
+    LOGGER.error("退出邮箱", f"{RETURN_WAIT_SECONDS:.0f} 秒内未确认邮箱已退出并返回庭院")
+    return False
 
 
 def recover_to_courtyard(
@@ -306,26 +324,8 @@ def recover_to_courtyard(
     *,
     fallback: Optional[Callable[[Any], Any]] = None,
 ) -> Any:
-    """先取消邮件插画启用弹窗，再交给通用恢复逐层返回庭院。"""
-    LOGGER.set_stage("邮件专属恢复")
-    deadline = time.monotonic() + ILLUSTRATION_RECOVERY_SECONDS
-    cancel_clicks = 0
-    while time.monotonic() < deadline:
-        if stop_event is not None and stop_event.is_set():
-            return False
-        frame = _take_frame()
-        if frame is None:
-            continue
-        if not _cancel_mail_reward_prompt(frame, deadline):
-            break
-        cancel_clicks += 1
-
-    if cancel_clicks:
-        LOGGER.info("专属恢复", f"邮件奖励启用提示已处理，共点击取消 {cancel_clicks} 次")
-    if fallback is None:
-        frame = _take_frame()
-        return frame is not None and _match(frame, "main")[1] is not None
-    return fallback(stop_event)
+    """邮件页面沿正常优先级退出，持续无法识别时交给通用恢复。"""
+    return _close_mailbox(stop_event=stop_event, fallback=fallback)
 
 
 def run() -> bool:
@@ -345,7 +345,7 @@ def run() -> bool:
 
     LOGGER.info("邮件检查", "检测到邮箱红点，进入邮箱领取附件")
     LOGGER.set_stage("进入邮箱")
-    # 2. 打开未读邮箱并处理领取弹窗。
+    # 2. 打开未读邮箱，领取并退出，最后以庭院画面确认完成。
     remaining = entry_deadline - time.monotonic()
     if remaining <= 0 or not _click_until_disappears(
         "mail_unread", "进入邮箱", mail_rect, min(ACTION_CONFIRM_SECONDS, remaining),
@@ -354,10 +354,6 @@ def run() -> bool:
     LOGGER.set_stage("领取附件")
     if not _claim_mail():
         return False
-    # 3. 关闭邮箱并确认庭院，避免下一任务从邮件页开始。
-    if not _close_mailbox():
-        return False
-
     LOGGER.info("完成", "邮件领取完成，已返回庭院首页")
     return True
 

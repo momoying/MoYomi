@@ -243,6 +243,56 @@ class AccountSignTests(unittest.TestCase):
         self.assertIn("等待庭院", report.reason)
         click.assert_not_called()
 
+    def test_phone_binding_waits_for_cancel_even_with_a_visible_courtyard(self):
+        bind = (975, 456, 1041, 533)
+        cancel = (450, 425, 575, 466)
+        main = {"main": (650, 130, 695, 183)}
+        activity = {"close_pink": (1190, 30, 1230, 80)}
+        frames = [
+            main | {"phone_bind": bind},
+            main | activity | {"phone_bind": bind},
+            main | activity, main | activity,
+            main | activity | {"phone_bind_cancel": cancel},
+            main | {"phone_bind_cancel": cancel},
+            main, main,
+        ]
+        with (
+            patch.object(sign, "_take_frame", side_effect=frames) as capture,
+            patch.object(sign, "_match", side_effect=lambda frame, name: (0.98, frame.get(name))),
+            patch.object(sign, "_click_region") as click,
+            patch.object(sign.time, "sleep"),
+        ):
+            self.assertTrue(sign._wait_for_courtyard())
+
+        self.assertEqual(capture.call_count, len(frames))
+        self.assertEqual(click.call_args_list, [
+            call(bind, "前往绑定"), call(cancel, "取消手机绑定"), call(cancel, "取消手机绑定"),
+        ])
+
+    def test_phone_binding_timeout_reports_missing_cancel(self):
+        bind = (975, 456, 1041, 533)
+        frames = iter([(1, {"phone_bind": bind}), (2, {"main": bind}), (17, {"main": bind})])
+        now = 0
+
+        def capture():
+            nonlocal now
+            now, frame = next(frames)
+            return frame
+
+        with (
+            patch.object(sign, "_take_frame", side_effect=capture),
+            patch.object(sign, "_match", side_effect=lambda frame, name: (0.98, frame.get(name))),
+            patch.object(sign, "_click_region") as click,
+            patch.object(sign.time, "monotonic", side_effect=lambda: now),
+            patch.object(sign.time, "sleep"),
+            patch("builtins.print"),
+        ):
+            result, report = run_task_call(sign._wait_for_courtyard)
+
+        self.assertFalse(result)
+        self.assertIn("未识别到取消按钮", report.reason)
+        click.assert_called_once_with(bind, "前往绑定")
+
 
 if __name__ == "__main__":
     unittest.main()

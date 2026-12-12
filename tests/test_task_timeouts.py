@@ -74,35 +74,35 @@ class TaskTimeoutTests(unittest.TestCase):
         self.assertAlmostEqual(sleep.call_args.args[0], 0.2)
         click.assert_not_called()
 
-    def test_mail_close_and_consignment_reward_use_remaining_budget(self):
-        for module, action, finder, clicker in [
-            (mail, "_close_mailbox", "_wait_for_any", "_click_until_disappears"),
-            (consignment, "_dismiss_reward", "_wait_for_template", None),
-        ]:
-            for expired in (False, True):
-                with self.subTest(task=module.__name__, expired=expired), ExitStack() as stack:
-                    budget = module.MAIL_PAGE_WAIT_SECONDS if module is mail else module.REWARD_WAIT_SECONDS
-                    clock = [0.0]
-                    stack.enter_context(patch.object(module.time, "monotonic", side_effect=lambda: clock[0]))
+    def test_mail_does_not_click_overlay_after_exit_deadline(self):
+        with (
+            patch.object(mail.time, "monotonic", side_effect=[0, 0, mail.RETURN_WAIT_SECONDS]),
+            patch.object(mail, "_take_frame", return_value=object()),
+            patch.object(mail, "_mail_exit_state", return_value=("star_cancel", RECT)),
+            patch.object(mail, "_click_rect") as click,
+        ):
+            self.assertFalse(mail._close_mailbox())
+        click.assert_not_called()
 
-                    def find(*args, **kwargs):
-                        clock[0] = budget + 1.0 if expired else budget - 0.2
-                        if module is mail:
-                            return object(), args[0][0], RECT, 0.95
-                        return object(), RECT, 0.95
+    def test_consignment_reward_uses_remaining_budget(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired), ExitStack() as stack:
+                budget = consignment.REWARD_WAIT_SECONDS
+                clock = [0.0]
+                stack.enter_context(patch.object(consignment.time, "monotonic", side_effect=lambda: clock[0]))
 
-                    stack.enter_context(patch.object(module, finder, side_effect=find))
-                    if clicker:
-                        click = stack.enter_context(patch.object(module, clicker, return_value=True))
-                    else:
-                        click = stack.enter_context(patch.object(module.DEVICE, "click_until_disappears", return_value=True))
-                    stack.enter_context(patch.object(module.LOGGER, "info"))
-                    self.assertEqual(getattr(module, action)(), not expired)
-                    if expired:
-                        click.assert_not_called()
-                    else:
-                        remaining = click.call_args.args[3] if clicker else click.call_args.kwargs["timeout"]
-                        self.assertAlmostEqual(remaining, 0.2)
+                def find(*args, **kwargs):
+                    clock[0] = budget + 1.0 if expired else budget - 0.2
+                    return object(), RECT, 0.95
+
+                stack.enter_context(patch.object(consignment, "_wait_for_template", side_effect=find))
+                click = stack.enter_context(patch.object(consignment.DEVICE, "click_until_disappears", return_value=True))
+                stack.enter_context(patch.object(consignment.LOGGER, "info"))
+                self.assertEqual(consignment._dismiss_reward(), not expired)
+                if expired:
+                    click.assert_not_called()
+                else:
+                    self.assertAlmostEqual(click.call_args.kwargs["timeout"], 0.2)
 
     def test_reward_animation_consumes_click_budget(self):
         clock = [0.0]

@@ -21,7 +21,7 @@ class TaskFlowTests(unittest.TestCase):
             for name, result in results.items()
         }
 
-    def test_mail_cancels_chained_reward_prompts_during_normal_claim(self):
+    def test_mail_clears_chained_reward_overlays_before_retrying_mailbox_close(self):
         unread = (1100, 25, 1150, 80)
         claim = (90, 595, 170, 662)
         confirm = (680, 510, 860, 580)
@@ -29,14 +29,25 @@ class TaskFlowTests(unittest.TestCase):
         close = (1150, 65, 1193, 123)
         cancel = (460, 489, 624, 546)
         second_cancel = (472, 500, 636, 557)
+        pink_close = (1190, 30, 1230, 80)
+        second_pink_close = (810, 245, 848, 295)
+        mailbox = {"close": close, "mailbox_title": close}
+        main = {"main": (650, 130, 695, 183)}
         frames = iter([
             (0.2, {"claim_all": claim}), (1.0, {"confirm": confirm}),
-            (1.5, {"illustration_cancel": cancel, "reward": reward}),
-            (2.1, {"reward": reward}), (4.2, {"reward": reward}),
-            (4.8, {"illustration_cancel": second_cancel, "close": close}),
-            (5.4, {"close": close}),
-            (6.0, {"illustration_cancel": cancel, "close": close}), (6.6, {"close": close}),
-            (7.2, {"main": (650, 130, 695, 183)}),
+            (1.5, mailbox | {"illustration_cancel": cancel, "close_pink": pink_close, "reward": reward}),
+            (2.1, mailbox | {"close_pink": pink_close, "reward": reward}),
+            (2.7, mailbox | {"close_pink": second_pink_close, "reward": reward}),
+            (3.3, mailbox | {"close_pink": second_pink_close, "reward": reward}),
+            (3.9, mailbox | {"reward": reward}), (6.0, mailbox | {"reward": reward}),
+            (6.6, mailbox | {"star_cancel": second_cancel}),
+            (7.2, mailbox | {"star_cancel": second_cancel}),
+            (7.8, mailbox | {"star_cancel": second_cancel}),
+            (8.4, mailbox), (9.0, mailbox),
+            (9.6, mailbox | {"illustration_cancel": cancel}),
+            (10.2, mailbox), (10.8, mailbox),
+            (11.4, main), (12.0, main | {"close_pink": pink_close}),
+            (12.6, main), (13.2, main),
         ])
         now = 0.0
 
@@ -62,21 +73,29 @@ class TaskFlowTests(unittest.TestCase):
 
         self.assertTrue(complete)
         self.assertIsNone(report.reason)
-        self.assertEqual([entry.args[0] for entry in confirm_click.call_args_list], ["mail_unread", "confirm", "close"])
+        self.assertEqual([entry.args[0] for entry in confirm_click.call_args_list], ["mail_unread", "confirm"])
         self.assertEqual(click.call_args_list, [
             call(claim, "一键领取"), call(cancel, "邮件奖励启用/取消"),
+            call(pink_close, "关闭邮件奖励弹窗"),
+            call(second_pink_close, "关闭邮件奖励弹窗"),
             call(area, f"获得奖励{side}空白区域"), call(second_cancel, "邮件奖励启用/取消"),
-            call(cancel, "邮件奖励启用/取消"),
+            call(second_cancel, "邮件奖励启用/取消"),
+            call(close, "退出邮箱"), call(cancel, "邮件奖励启用/取消"), call(close, "退出邮箱"),
+            call(pink_close, "关闭邮件奖励弹窗"),
         ])
 
     def test_mail_prompt_alone_does_not_complete_when_mail_is_still_claimable(self):
         rect = (100, 100, 200, 200)
         for still_claimable in (False, True):
             with self.subTest(still_claimable=still_claimable):
-                mailbox = {"close": rect}
+                mailbox = {"close": rect, "mailbox_title": rect}
                 if still_claimable:
                     mailbox["claim_all"] = rect
-                frames = iter([(1, {"illustration_cancel": rect}), (2, mailbox), (11, {})])
+                snapshots = [(1, {"illustration_cancel": rect}), (2, mailbox), (3, mailbox)]
+                if not still_claimable:
+                    snapshots.extend([(4, {"main": rect}), (5, {"main": rect})])
+                snapshots.append((mail.RETURN_WAIT_SECONDS + 1, mailbox))
+                frames = iter(snapshots)
                 now = 0
 
                 def capture():
@@ -92,8 +111,11 @@ class TaskFlowTests(unittest.TestCase):
                     patch.object(mail.time, "sleep"),
                     patch("builtins.print"),
                 ):
-                    self.assertEqual(mail._finish_claim_reward(), not still_claimable)
-                click.assert_called_once_with(rect, "邮件奖励启用/取消")
+                    self.assertEqual(mail._close_mailbox(expect_reward=True), not still_claimable)
+                expected_clicks = [call(rect, "邮件奖励启用/取消")]
+                if not still_claimable:
+                    expected_clicks.append(call(rect, "退出邮箱"))
+                self.assertEqual(click.call_args_list, expected_clicks)
 
     def test_member_reserve_warns_at_200_or_more_but_fails_below_200(self):
         warning = Mock()
