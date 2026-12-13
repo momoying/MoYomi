@@ -48,6 +48,7 @@ class AssistantDashboard(
             COLORS["border"] = str(saved_palette.get("outline", COLORS["border"]))
         self.stop_event = threading.Event()
         self.tool_stop_event = threading.Event()
+        self.screenshot_stop_event: Optional[threading.Event] = None
         self.running = False
         self.tool_running = False
         self.active_section = "daily"

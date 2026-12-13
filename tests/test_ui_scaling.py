@@ -74,12 +74,46 @@ class WindowScalingTests(unittest.TestCase):
         self.assertIsNone(surface.scale.scale_y)
         self.assertAlmostEqual(surface.scale.scale, 606 / CANVAS_HEIGHT)
 
+    def test_rebuilding_theme_preserves_the_viewport_scale_until_the_next_resize(self):
+        dashboard = object.__new__(AssistantDashboard)
+        dashboard.page = SimpleNamespace(title="MoYomi", window=ft.Window(), controls=[])
+        dashboard.settings = {}
+        dashboard.active_section = "tools"
+        dashboard.update_notice = ft.Text()
+        dashboard.running_badge = ft.Text()
+        dashboard._build_daily_page = ft.Column
+        dashboard._build_tools_page = ft.Column
+        dashboard._build_settings_page = ft.Column
+        dashboard._build_navigation = ft.Row
+        dashboard._apply_navigation_style = Mock()
+        dashboard.refresh_cards = Mock()
+        dashboard._show_section = Mock()
+        dashboard._safe_update = Mock()
+
+        with patch("ui_app.pages.layout.windows_work_area", return_value=None):
+            dashboard._configure_window()
+            dashboard.page.controls.append(dashboard._build_layout())
+            dashboard._on_viewport_size_change(SimpleNamespace(width=1266, height=778))
+            original = dashboard._layout_surface
+            dashboard._rebuild_theme_layout()
+
+            rebuilt = dashboard._layout_surface
+            self.assertIsNot(rebuilt, original)
+            self.assertEqual((rebuilt.scale.scale, rebuilt.left, rebuilt.top),
+                             (original.scale.scale, original.left, original.top))
+
+            dashboard._on_viewport_size_change(SimpleNamespace(width=996, height=606))
+            dashboard._on_viewport_size_change(SimpleNamespace(width=1266, height=778))
+            self.assertEqual((rebuilt.scale.scale, rebuilt.left, rebuilt.top),
+                             (original.scale.scale, original.left, original.top))
+
 
 class WindowCloseTests(unittest.IsolatedAsyncioTestCase):
     async def test_close_stops_daily_and_tool_workers_before_destroying_window(self):
         dashboard = object.__new__(AssistantDashboard)
         dashboard.stop_event = threading.Event()
         dashboard.tool_stop_event = threading.Event()
+        dashboard.screenshot_stop_event = threading.Event()
         dashboard._super_oni_lock = threading.RLock()
         slot_event = threading.Event()
         dashboard._super_oni_runs = {1: {"stop_event": slot_event}}
@@ -87,6 +121,7 @@ class WindowCloseTests(unittest.IsolatedAsyncioTestCase):
         async def destroy():
             self.assertTrue(dashboard.stop_event.is_set())
             self.assertTrue(dashboard.tool_stop_event.is_set())
+            self.assertTrue(dashboard.screenshot_stop_event.is_set())
             self.assertTrue(slot_event.is_set())
 
         window = SimpleNamespace(destroy=AsyncMock(side_effect=destroy))

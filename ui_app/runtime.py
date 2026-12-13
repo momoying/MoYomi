@@ -25,6 +25,9 @@ from ui_app.settings_store import *
 from ui_app.components import *
 
 
+LOG_TEXT_SIZE = 14
+
+
 class UiRuntimeMixin:
     def _safe_update(self) -> None:
         try:
@@ -98,6 +101,7 @@ class UiRuntimeMixin:
         elif "[ERROR]" in message:
             level = "ERROR"
         color = {
+            "INFO": COLORS["text"],
             "ERROR": COLORS["error"],
             "WARN": COLORS["warning"],
             "SUCCESS": COLORS["done"],
@@ -111,9 +115,8 @@ class UiRuntimeMixin:
         self.log_view.controls.append(
             ft.Text(
                 rendered,
-                size=11,
+                size=LOG_TEXT_SIZE,
                 color=color,
-                font_family="Consolas",
                 selectable=True,
             )
         )
@@ -148,6 +151,7 @@ class UiRuntimeMixin:
             elif "[ERROR]" in message:
                 level = "ERROR"
         color = {
+            "INFO": COLORS["text"],
             "ERROR": COLORS["error"],
             "WARN": COLORS["warning"],
             "SUCCESS": COLORS["done"],
@@ -171,9 +175,8 @@ class UiRuntimeMixin:
         self.tool_log_sequence += 1
         control = ft.Text(
             rendered,
-            size=11,
+            size=LOG_TEXT_SIZE,
             color=color,
-            font_family="Consolas",
             selectable=True,
         )
         control.data = (logged_at.timestamp(), self.tool_log_sequence)
@@ -228,6 +231,8 @@ class UiRuntimeMixin:
                             self._apply_worker_finished(**payload)
                         elif event_type == "tool_finished":
                             self._apply_tool_finished(**payload)
+                        elif event_type == "tool_capture_finished":
+                            self._apply_tool_capture_finished(*payload)
                         elif event_type == "secret_attempts":
                             self._apply_secret_attempts(payload)
                         elif event_type == "baigui_progress":

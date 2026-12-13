@@ -25,6 +25,9 @@ PAGE_TIMEOUT = 15
 BATTLE_TIMEOUT = 60
 TRANSITION_RECHECK_DELAY = .5
 LEAVE_TRANSITION_DELAY = 1.0
+ISLAND_LEAVE_RETRY_DELAY = 5.0
+BOUNTY_RECHECK_DELAY = .5
+BOUNTY_TIMEOUT = 8.0
 RETRY_POINT_OFFSETS = (0, 1, -1)
 ISLAND_DOWNSAMPLE = 4
 ISLAND_SCALES = (1, .95, 1.05, .9, 1.1, .85, 1.15, .8, 1.2, .75, .7, .65, .6)
@@ -301,15 +304,67 @@ def _poll_interval(expected, previous):
     return POLL_INTERVAL
 
 
-def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callback=None, click_match=None):
+def _bounty_buttons(frame):
+    if frame is None or frame.shape[:2] != (720, 1280):
+        return None
+    accept = _find(frame, "bounty_accept")
+    if accept is None:
+        return None
+    reject = _find(frame, "bounty_reject")
+    # 同一弹窗的两个按钮上下排列，单个通用按钮命中不足以识别邀请。
+    if reject is not None and abs(accept[0] - reject[0]) <= 25 and 60 <= reject[1] - accept[1] <= 120:
+        return accept, reject
+    return None
+
+
+def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callback=None,
+                   click_match=None, accept_bounty_magatama=False):
     click_match = click_match or _click_match
     deadline = time.monotonic() + timeout
     island_clicked = previous is not None and previous[0] == "map"
     leaving = previous is not None and previous[3] == "leave"
+    leaving_treasure_or_hub = leaving and previous[0] in ("treasure", "hub")
     retry_limit = ISLAND_RETRY_LIMIT if island_clicked else len(RETRY_POINT_OFFSETS)
-    retry_at = None if island_clicked else time.monotonic() + TRANSITION_RECHECK_DELAY
+    retry_delay = TRANSITION_RECHECK_DELAY
+    if leaving_treasure_or_hub:
+        retry_limit = 1
+        retry_delay = ISLAND_LEAVE_RETRY_DELAY
+    retry_at = None if island_clicked else time.monotonic() + retry_delay
     retries = 0
     poll_interval = _poll_interval(expected, previous)
+    bounty_budget = BOUNTY_TIMEOUT
+
+    def capture():
+        nonlocal deadline, bounty_budget
+        frame = DEVICE.screenshot()
+        buttons = _bounty_buttons(frame)
+        if buttons is None:
+            return frame, True
+
+        # 给前景弹窗留出独立预算，处理完再继续等待原来的页面。
+        start = time.monotonic()
+        bounty_deadline = start + bounty_budget
+        while buttons is not None:
+            remaining = bounty_deadline - time.monotonic()
+            if remaining <= 0:
+                report_failure("悬赏协作邀请未能关闭", frame=frame)
+                return frame, False
+            _wait(min(BOUNTY_RECHECK_DELAY, remaining), stop_event)
+            frame = DEVICE.screenshot()
+            buttons = _bounty_buttons(frame)
+            if buttons is not None and time.monotonic() < bounty_deadline:
+                accept = accept_bounty_magatama and _find(frame, "bounty_jade") is not None
+                template = "bounty_accept" if accept else "bounty_reject"
+                area = buttons[0] if accept else buttons[1]
+                _wait(0, stop_event)
+                if not click_match(("bounty", None, (area,), template), click_callback):
+                    return frame, False
+
+        elapsed = time.monotonic() - start
+        bounty_budget -= elapsed
+        deadline += elapsed
+        return frame, True
+
     if island_clicked:
         _wait(random.uniform(*ISLAND_AFTER_CLICK_DELAY), stop_event)
     elif leaving:
@@ -318,7 +373,9 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
     while time.monotonic() < deadline:
         _wait(0, stop_event)
         next_poll = time.monotonic() + poll_interval
-        frame = DEVICE.screenshot()
+        frame, cleared = capture()
+        if not cleared:
+            return None
         if frame is not None:
             if frame.shape[:2] != (720, 1280):
                 report_failure("请将游戏分辨率设置为 1280×720", frame=frame)
@@ -326,6 +383,9 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
             match = _recognize(frame, expected)
             if match is not None:
                 return match
+            if leaving_treasure_or_hub and retries < retry_limit and _is_map(frame):
+                # 地图已出现，后续只等可识别的岛名或首领，不再补点离开。
+                retry_limit = 0
             if expected == ENTRY_PAGES and _match(frame, StartupAssets.I_MAIN):
                 report_failure("截到的是庭院，请检查所选 MuMu 实例并进入六道之门", frame=frame)
                 return None
@@ -357,7 +417,9 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
 
     if leaving:
         _wait(0, stop_event)
-        frame = DEVICE.screenshot()
+        frame, cleared = capture()
+        if not cleared:
+            return None
         if frame is not None and frame.shape[:2] == (720, 1280):
             cancel = _recognize(frame, ("summon_cancel",))
             if cancel is not None:
@@ -365,7 +427,9 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
                 if not click_match(cancel, click_callback):
                     return None
                 _wait(TRANSITION_RECHECK_DELAY, stop_event)
-                frame = DEVICE.screenshot()
+                frame, cleared = capture()
+                if not cleared:
+                    return None
             if (frame is not None and frame.shape[:2] == (720, 1280)
                     and (cancel is None or _find(frame, "summon_cancel") is None)):
                 match = _recognize(frame, expected)
@@ -381,7 +445,8 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
     return None
 
 
-def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None, touch_callback=None):
+def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None, touch_callback=None,
+        accept_bounty_magatama=False):
     if type(max_runs) is not int or max_runs < 1:
         raise ValueError("最多通关次数必须为正整数")
     if stop_event is not None and stop_event.is_set():
@@ -427,7 +492,8 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
         while True:
             automation.config["screenshot_speed"] = _poll_interval(expected, previous)
             match = _wait_for_page(expected, timeout, stop_event,
-                                   previous=previous, click_callback=click_callback, click_match=click_match)
+                                   previous=previous, click_callback=click_callback, click_match=click_match,
+                                   accept_bounty_magatama=accept_bounty_magatama)
             if match is None:
                 return False
             page, node, _, _ = match

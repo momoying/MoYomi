@@ -386,6 +386,7 @@ class ToolsPageMixin:
         self.super_oni_options_control.visible = tool_name == "super_oni"
         self.baigui_options_control.visible = tool_name == "baigui"
         self.rokudo_max_runs.visible = self.rokudo_log_view.visible = tool_name == "rokudo"
+        self.rokudo_bounty_policy.visible = tool_name == "rokudo"
         self.rokudo_timing.visible = tool_name == "rokudo"
         self.tool_log_view.visible = tool_name != "rokudo"
         self.tool_start_button.content = "全部启动" if tool_name == "super_oni" else "开始"
@@ -406,10 +407,27 @@ class ToolsPageMixin:
 
 
     def _build_tools_page(self) -> ft.Control:
+        self.screenshot_button = ft.Button(
+            content="截图", icon=ft.Icons.PHOTO_CAMERA_OUTLINED, on_click=self._take_tool_screenshot,
+        )
+        self.screenshot_series_button = ft.Button(
+            content="开始连续截图", icon=ft.Icons.PHOTO_LIBRARY_OUTLINED, on_click=self._toggle_tool_screenshots,
+        )
+        self.screenshot_status = ft.Text(size=12, selectable=True, visible=False)
         self.rokudo_max_runs = ft.TextField(
             label="最多通关次数",
             keyboard_type=ft.KeyboardType.NUMBER,
             border_radius=10,
+            dense=True,
+            visible=False,
+        )
+        self.rokudo_bounty_policy = ft.Dropdown(
+            label="悬赏协作邀请",
+            value="reject_all",
+            options=[
+                ft.DropdownOption(key="reject_all", text="全部拒绝"),
+                ft.DropdownOption(key="magatama_only", text="仅接受勾协"),
+            ],
             dense=True,
             visible=False,
         )
@@ -435,6 +453,7 @@ class ToolsPageMixin:
                     self.market_refresh_count_control,
                     self._build_super_oni_controls(),
                     self.rokudo_max_runs,
+                    self.rokudo_bounty_policy,
                     self.rokudo_timing,
                     self._build_baigui_controls(),
                     ft.Divider(height=8, color=COLORS["border"]),
@@ -459,8 +478,9 @@ class ToolsPageMixin:
         tool_log_panel = self._panel(
             "小工具日志",
             ft.Icons.TERMINAL_ROUNDED,
-            ft.Column([self.tool_log_view, self.rokudo_log_view], expand=True),
+            ft.Column([self.screenshot_status, self.tool_log_view, self.rokudo_log_view], expand=True),
             expand=True,
+            actions=ft.Row([self.screenshot_button, self.screenshot_series_button], spacing=8),
         )
         content = ft.Row(
             [
@@ -472,6 +492,73 @@ class ToolsPageMixin:
             vertical_alignment=ft.CrossAxisAlignment.STRETCH,
         )
         return ft.Column([selector, content], spacing=14, expand=True)
+
+
+    async def _take_tool_screenshot(self, _event: Any = None) -> None:
+        self._start_tool_capture(continuous=False)
+
+    async def _toggle_tool_screenshots(self, _event: Any = None) -> None:
+        if self.screenshot_stop_event is None:
+            self._start_tool_capture(continuous=True)
+        elif not self.screenshot_series_button.disabled:
+            self.screenshot_stop_event.set()
+            self.screenshot_series_button.disabled = True
+            self.screenshot_status.value = "正在停止连续截图…"
+            self._safe_update()
+
+    def _start_tool_capture(self, *, continuous: bool) -> None:
+        if self.screenshot_stop_event is not None:
+            return
+        self.screenshot_status.visible = True
+        target = self._selected_mumu()
+        if target is None:
+            self.screenshot_status.value = "请先在设置中选择运行中的 MuMu 实例"
+            self.screenshot_status.color = COLORS["warning"]
+            self._safe_update()
+            return
+        settings = dict(self.settings)
+        stop_event = self.screenshot_stop_event = threading.Event()
+        self.screenshot_button.disabled = True
+        self.screenshot_series_button.disabled = not continuous
+        if continuous:
+            self.screenshot_series_button.content = "停止连续截图"
+            self.screenshot_series_button.icon = ft.Icons.STOP_ROUNDED
+            self.screenshot_status.value = f"连续截图中 · 实例 {target['index']} · 间隔 {settings['screenshot_interval']:g} 秒"
+        else:
+            self.screenshot_status.value = f"正在截图 · 实例 {target['index']}"
+        self.screenshot_status.color = COLORS["active"]
+        self._safe_update()
+        self.page.run_thread(self._tool_capture_worker, settings, dict(target), stop_event, continuous)
+
+    def _tool_capture_worker(self, settings, target, stop_event, continuous):
+        from ui_app.tool_sessions import capture_tool_screenshots
+
+        path = None
+        error = None
+        try:
+            directory = capture_tool_screenshots(settings, target, stop_event, continuous=continuous)
+            if directory is not None and (directory / "00001.png").is_file():
+                path = directory if continuous else directory / "00001.png"
+        except Exception as exc:
+            error = str(exc)
+        self.ui_queue.put(("tool_capture_finished", (stop_event, path, error)))
+
+    def _apply_tool_capture_finished(self, stop_event, path, error):
+        if stop_event is not self.screenshot_stop_event:
+            return
+        self.screenshot_stop_event = None
+        self.screenshot_button.disabled = self.screenshot_series_button.disabled = False
+        self.screenshot_series_button.content = "开始连续截图"
+        self.screenshot_series_button.icon = ft.Icons.PHOTO_LIBRARY_OUTLINED
+        if error:
+            self.screenshot_status.value = f"截图失败 · {error}"
+            self.screenshot_status.color = COLORS["error"]
+        elif path is not None:
+            self.screenshot_status.value = f"已保存 · {path}"
+            self.screenshot_status.color = COLORS["done"]
+        else:
+            self.screenshot_status.value = "已停止，未保存截图"
+            self.screenshot_status.color = COLORS["muted"]
 
 
     def _load_tool_module(self, tool_name: str):
@@ -577,6 +664,7 @@ class ToolsPageMixin:
         self.tool_status.color = COLORS["active"]
         if self.active_tool == "rokudo":
             self.rokudo_max_runs.disabled = True
+            self.rokudo_bounty_policy.disabled = True
             self.rokudo_log_view.controls.clear()
             self.rokudo_timing.value = ROKUDO_TIMING_EMPTY
         else:
@@ -681,6 +769,7 @@ class ToolsPageMixin:
                     runner = lambda: module.run(
                         max_runs=int(self.rokudo_max_runs.value),
                         stop_event=self.tool_stop_event,
+                        accept_bounty_magatama=self.rokudo_bounty_policy.value == "magatama_only",
                         click_callback=lambda template, point: self.ui_queue.put(("rokudo_click", (template, point))),
                         timing_callback=lambda elapsed, average, count: self.ui_queue.put(
                             ("rokudo_timing", (elapsed, average, count))
@@ -784,6 +873,7 @@ class ToolsPageMixin:
         self.market_refresh_count_field.disabled = False
         if tool_name == "rokudo":
             self.rokudo_max_runs.disabled = False
+            self.rokudo_bounty_policy.disabled = False
         self._set_baigui_controls_disabled(False)
         self._set_super_oni_controls_disabled(False)
         if tool_name == "super_oni":

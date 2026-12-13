@@ -1,4 +1,4 @@
-"""超鬼王多实例运行：各线程独立设备与任务状态，共享受锁保护的 OCR。"""
+"""小工具的独立设备会话。"""
 
 from concurrent.futures import ThreadPoolExecutor
 
@@ -7,6 +7,25 @@ from module.base.device import TaskDevice
 from module.diagnostics import ErrorScreenshotManager
 from module.logging import TaskLogger
 from module.task_execution import ExecutionReport, run_task_call
+
+
+def capture_tool_screenshots(settings, target, stop_event, *, continuous):
+    """保持目标实例和截图间隔固定，避免修改任务正在用的设备会话。"""
+    if stop_event.is_set():
+        return None
+    backend = automation.create_session()
+    try:
+        backend.configure_runtime_paths(str(settings["adb_path"]), str(settings["mumu_path"]))
+        if not backend.configure_mumu_target(target["adb_port"], str(target["index"])):
+            raise OSError(f"无法连接 MuMu 实例 {target['index']}")
+        if stop_event.is_set():
+            return None
+        # 同一 MuMu 实例同时开两路 IPC 连接会影响原任务的截图。
+        backend.config["screenshot_method"] = "adb"
+        backend.config["screenshot_speed"] = float(settings["screenshot_interval"])
+        return backend.capture_screenshots(stop_event=stop_event, single=not continuous)
+    finally:
+        backend.reset_screenshot_backend()
 
 
 def run_super_oni_targets(settings, targets, stop_event, load_tool, emit):

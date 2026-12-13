@@ -18,6 +18,7 @@ from ui_app.window_layout import (
 class LayoutMixin:
     def _configure_window(self) -> None:
         self._window_work_area = None
+        self._canvas_fit = (1.0, 0.0, 0.0)
         self.page.window.aspect_ratio = WINDOW_WIDTH / WINDOW_HEIGHT
         self.page.window.prevent_close = True
         self.page.window.on_event = self._on_window_event
@@ -44,6 +45,9 @@ class LayoutMixin:
         if event.type == ft.WindowEventType.CLOSE:
             self.stop_event.set()
             self._signal_tool_stop()
+            screenshot_stop = getattr(self, "screenshot_stop_event", None)
+            if screenshot_stop is not None:
+                screenshot_stop.set()
             await self.page.window.destroy()
         elif event.type in {ft.WindowEventType.MOVED, ft.WindowEventType.FOCUS, ft.WindowEventType.RESTORE}:
             self._fit_window_to_screen()
@@ -55,6 +59,7 @@ class LayoutMixin:
         fitted = fit_canvas(event.width, event.height)
         if fitted is None:
             return
+        self._canvas_fit = fitted
         scale, left, top = fitted
         surface = self._layout_surface
         surface.scale = ft.Scale(scale=scale, alignment=ft.Alignment.TOP_LEFT, transform_hit_tests=True)
@@ -208,13 +213,15 @@ class LayoutMixin:
             fit=ft.StackFit.EXPAND,
             expand=True,
         )
+        # 主题重建可能不改变视口尺寸，沿用上一次尺寸事件计算出的比例。
+        scale, left, top = self._canvas_fit
         self._layout_surface = ft.Container(
             content=content,
             width=CANVAS_WIDTH,
             height=CANVAS_HEIGHT,
-            left=0,
-            top=0,
-            scale=ft.Scale(scale=1, alignment=ft.Alignment.TOP_LEFT, transform_hit_tests=True),
+            left=left,
+            top=top,
+            scale=ft.Scale(scale=scale, alignment=ft.Alignment.TOP_LEFT, transform_hit_tests=True),
         )
         return ft.Stack(
             [self._layout_surface],

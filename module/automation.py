@@ -543,6 +543,7 @@ def _take_screenshot_by_adb(*, attempts=2, timeout=12) -> np.ndarray | None:
                 capture_output=True,
                 check=True,
                 timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
 
             if result.stdout:
@@ -678,30 +679,40 @@ def save_screenshot(output_path: str = "screenshot.png", frame: np.ndarray | Non
     return output_path
 
 
-def capture_screenshots(seconds: float) -> Path:
-    """按当前截图间隔连续截图，返回本次 PNG 序列所在目录。"""
-    if not math.isfinite(seconds) or seconds <= 0:
+def capture_screenshots(seconds: float | None = None, *, stop_event=None, single=False) -> Path:
+    """按当前间隔截图，支持定时、手动停止或单张，返回 PNG 所在目录。"""
+    if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
         raise ValueError("截图时长必须为正数")
+    if seconds is None and stop_event is None and not single:
+        raise ValueError("连续截图需要指定时长或停止事件")
     check_stopped()
 
     root = Path(__file__).resolve().parent / "截图"
     root.mkdir(exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d_%H%M%S_"), dir=root))
     interval = float(config.get("screenshot_speed", 0) or 0)
-    deadline = time.monotonic() + seconds
+    deadline = time.monotonic() + seconds if seconds is not None else math.inf
     index = 1
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (stop_event is not None and stop_event.is_set()):
         frame = take_screenshot()
+        if stop_event is not None and stop_event.is_set():
+            break
         if frame is None:
-            raise ScreenshotUnavailable("连续截图中断：无法获取模拟器截图")
+            saved = f"，已保存的截图在 {directory}" if index > 1 else ""
+            raise ScreenshotUnavailable(f"无法获取模拟器截图{saved}")
         next_capture = time.monotonic() + interval
         path = directory / f"{index:05d}.png"
         if save_screenshot(str(path), frame=frame) is None:
             raise OSError(f"无法保存截图：{path}")
+        if single:
+            break
         index += 1
         delay = min(next_capture, deadline) - time.monotonic()
         if delay > 0:
-            time.sleep(delay)
+            if stop_event is None:
+                time.sleep(delay)
+            elif stop_event.wait(delay):
+                break
     return directory
 
 

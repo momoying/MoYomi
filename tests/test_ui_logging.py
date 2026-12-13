@@ -163,8 +163,12 @@ class UiLogRenderingTests(unittest.TestCase):
         message = "00:33:47 [DEBUG] [协战奖励/挑战] 匹配分数 0.990"
         ui.AssistantDashboard._append_log_now(dashboard, "INFO", message)
         ui.AssistantDashboard._append_tool_log_now(dashboard, "INFO", message)
-        self.assertEqual(dashboard.log_view.controls[0].value, message)
-        self.assertEqual(dashboard.tool_log_view.controls[0].value, message)
+        for view in (dashboard.log_view, dashboard.tool_log_view):
+            [line] = view.controls
+            self.assertEqual(line.value, message)
+            self.assertEqual(line.size, 14)
+            self.assertIsNone(line.font_family)
+            self.assertTrue(line.selectable)
 
 
 if __name__ == "__main__":

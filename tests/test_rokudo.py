@@ -108,6 +108,80 @@ class RokuDoTests(TestCase):
         np.testing.assert_array_equal(report.frame, frame)
         capture.assert_called_once()
 
+    def test_chained_bounty_invites_take_priority_over_the_visible_route(self):
+        route = island_map()
+        place_template(route, rokudo.NODES["神秘"], 650, 320)
+        jade_invite = route.copy()
+        accept_area = place_template(jade_invite, rokudo.IMAGES["bounty_accept"], 852, 472)
+        reject_area = place_template(jade_invite, rokudo.IMAGES["bounty_reject"], 848, 560)
+        other_invite = jade_invite.copy()
+        place_template(jade_invite, rokudo.IMAGES["bounty_jade"], 682, 518)
+
+        for accept_magatama in (False, True):
+            with self.subTest(accept_magatama=accept_magatama):
+                now = 0.0
+
+                def wait(seconds, _stop_event):
+                    nonlocal now
+                    now += seconds
+
+                with (
+                    patch.object(rokudo.time, "monotonic", side_effect=lambda: now),
+                    patch.object(rokudo, "_wait", side_effect=wait),
+                    patch.object(rokudo.DEVICE, "screenshot", side_effect=[jade_invite, jade_invite, other_invite, route]),
+                    patch.object(rokudo.DEVICE, "click", return_value=True) as click,
+                ):
+                    on_click = Mock()
+                    found = rokudo._wait_for_page(
+                        rokudo.ROUTE_PAGES, .2, None, click_callback=on_click,
+                        accept_bounty_magatama=accept_magatama,
+                    )
+
+                self.assertEqual(found[:2], ("map", "神秘"))
+                first_template = "bounty_accept" if accept_magatama else "bounty_reject"
+                self.assertEqual([item.args[0] for item in on_click.call_args_list], [first_template, "bounty_reject"])
+                self.assertEqual(click.call_count, 2)
+                for tap, area in zip(click.call_args_list, (accept_area if accept_magatama else reject_area, reject_area)):
+                    x, y = tap.args
+                    self.assertTrue(area[0] < x < area[2] and area[1] < y < area[3])
+
+    def test_single_bounty_button_does_not_trigger_invite_handling(self):
+        frame = island_map()
+        place_template(frame, rokudo.NODES["神秘"], 650, 320)
+        place_template(frame, rokudo.IMAGES["bounty_accept"], 852, 472)
+        place_template(frame, rokudo.IMAGES["bounty_jade"], 682, 518)
+
+        with patch.object(rokudo.DEVICE, "screenshot", return_value=frame), patch.object(rokudo.DEVICE, "click") as click:
+            found = rokudo._wait_for_page(rokudo.ROUTE_PAGES, 1, None, accept_bounty_magatama=True)
+
+        self.assertEqual(found[:2], ("map", "神秘"))
+        click.assert_not_called()
+
+    def test_stuck_bounty_invite_stops_without_clicking_the_route(self):
+        frame = island_map()
+        place_template(frame, rokudo.NODES["神秘"], 650, 320)
+        place_template(frame, rokudo.IMAGES["bounty_accept"], 852, 472)
+        place_template(frame, rokudo.IMAGES["bounty_reject"], 848, 560)
+        now = 0.0
+
+        def wait(seconds, _stop_event):
+            nonlocal now
+            now += seconds
+
+        with (
+            patch.object(rokudo, "BOUNTY_TIMEOUT", 1.5),
+            patch.object(rokudo.time, "monotonic", side_effect=lambda: now),
+            patch.object(rokudo, "_wait", side_effect=wait),
+            patch.object(rokudo.DEVICE, "screenshot", return_value=frame),
+            patch.object(rokudo.DEVICE, "click", return_value=True),
+        ):
+            on_click = Mock()
+            result, report = run_task_call(rokudo._wait_for_page, rokudo.ROUTE_PAGES, 1, None, click_callback=on_click)
+
+        self.assertIsNone(result)
+        self.assertIn("悬赏协作邀请未能关闭", report.reason)
+        self.assertEqual([item.args[0] for item in on_click.call_args_list], ["bounty_reject", "bounty_reject"])
+
     def test_tools_refresh_stale_mumu_target_before_launch(self):
         class Dashboard(ToolsPageMixin, SettingsPageMixin):
             pass
@@ -318,8 +392,7 @@ class RokuDoTests(TestCase):
         self.assertTrue(left <= x < right and top <= y < bottom, (x, y))
 
     def test_map_tap_rechecks_then_retries_at_fresh_coordinates_up_to_five_times(self):
-        frame = Mock()
-        frame.shape = (720, 1280, 3)
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         selected = ("map", "神秘", ((357, 454, 420, 533),), "mystery_node")
         areas = (
             (890, 280, 953, 359),
@@ -383,9 +456,9 @@ class RokuDoTests(TestCase):
 
     def test_leave_waits_one_second_before_recognition_and_after_a_retry(self):
         old_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-        place_template(old_frame, rokudo.IMAGES["hub_title"], 98, 26)
+        place_template(old_frame, rokudo.IMAGES["shop_title"], 98, 26)
         place_template(old_frame, rokudo.IMAGES["leave"], 1150, 620)
-        previous = rokudo._recognize(old_frame, ("hub",))
+        previous = rokudo._recognize(old_frame, ("shop",))
         self.assertEqual(previous[3], "leave")
         map_frame = island_map()
         place_template(map_frame, rokudo.NODES["神秘"], 650, 320)
@@ -418,6 +491,54 @@ class RokuDoTests(TestCase):
                 self.assertEqual(match[:2], ("map", "神秘"))
                 self.assertEqual(capture_times, expected_captures)
                 self.assertEqual(click_times, expected_clicks)
+
+    def test_treasure_and_hub_only_retry_leave_if_the_map_has_not_appeared(self):
+        map_without_island = island_map()
+        route = map_without_island.copy()
+        place_template(route, rokudo.NODES["神秘"], 650, 320)
+
+        for page, marker, position in (("treasure", "treasure", (550, 180)), ("hub", "hub_title", (98, 26))):
+            old_frame = np.zeros_like(route)
+            place_template(old_frame, rokudo.IMAGES[marker], *position)
+            place_template(old_frame, rokudo.IMAGES["leave"], 1150, 620)
+            previous = rokudo._recognize(old_frame, (page,))
+            self.assertEqual(previous[3], "leave")
+            for map_ready_at, map_seen_early, expected_retries in (
+                (2, False, 0), (7, True, 0), (12, False, 1),
+            ):
+                with self.subTest(page=page, map_ready_at=map_ready_at, map_seen_early=map_seen_early):
+                    now = 0.0
+                    retries = []
+
+                    def wait(seconds, _stop_event):
+                        nonlocal now
+                        now += seconds
+
+                    def capture():
+                        if now >= map_ready_at:
+                            return route
+                        if map_seen_early and 2 <= now < 5:
+                            return map_without_island
+                        return old_frame
+
+                    def tap(match, _callback, _point):
+                        retries.append((now, match[3]))
+                        return True
+
+                    with (
+                        patch.object(rokudo.DEVICE, "screenshot", side_effect=capture),
+                        patch.object(rokudo.time, "monotonic", side_effect=lambda: now),
+                        patch.object(rokudo, "_wait", side_effect=wait),
+                    ):
+                        found = rokudo._wait_for_page(rokudo.ROUTE_PAGES, 15, None, previous=previous, click_match=tap)
+
+                    self.assertEqual(found[:2], ("map", "神秘"))
+                    self.assertEqual(len(retries), expected_retries)
+                    if retries:
+                        retry_at, action = retries[0]
+                        self.assertEqual(action, "leave")
+                        self.assertGreaterEqual(retry_at, 5)
+                        self.assertLessEqual(retry_at, 5 + rokudo.MAP_POLL_INTERVAL)
 
     def test_leave_timeout_cancels_summon_and_rechecks_island_once(self):
         popup = np.zeros((720, 1280, 3), dtype=np.uint8)

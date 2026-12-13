@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import queue
 import threading
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -13,7 +13,7 @@ from module import automation
 from module.task_execution import record_frame, report_failure
 from ui_app.constants import DEFAULT_SETTINGS
 from ui_app.pages.tools import ToolsPageMixin
-from ui_app.tool_sessions import run_super_oni_targets
+from ui_app.tool_sessions import capture_tool_screenshots, run_super_oni_targets
 
 
 TARGETS = [
@@ -23,6 +23,19 @@ TARGETS = [
 
 
 class DeviceSessionTests(TestCase):
+    def test_tool_capture_uses_a_read_only_adb_session_for_the_selected_instance(self):
+        backend = Mock(config={})
+        stop = threading.Event()
+        settings = dict(DEFAULT_SETTINGS, screenshot_interval=1.5)
+        with patch.object(automation, "create_session", return_value=backend):
+            result = capture_tool_screenshots(settings, TARGETS[1], stop, continuous=True)
+
+        self.assertIs(result, backend.capture_screenshots.return_value)
+        backend.configure_mumu_target.assert_called_once_with(TARGETS[1]["adb_port"], "1")
+        self.assertEqual(backend.config, {"screenshot_method": "adb", "screenshot_speed": 1.5})
+        backend.capture_screenshots.assert_called_once_with(stop_event=stop, single=False)
+        backend.reset_screenshot_backend.assert_called_once_with()
+
     def test_binding_rejects_mismatched_instance_and_port_before_connecting(self):
         backend = automation.create_session()
         previous_address = backend.adb_port
@@ -165,6 +178,39 @@ class ParallelToolTests(TestCase):
             with self.assertRaisesRegex(ValueError, '不能重复'):
                 run_super_oni_targets({}, [TARGETS[0], TARGETS[0]], threading.Event(), Mock(), Mock())
             factory.assert_not_called()
+
+
+class ScreenshotToolUiTests(IsolatedAsyncioTestCase):
+    async def test_capture_controls_start_and_stop_independently_of_the_active_tool(self):
+        ui = ToolsPageMixin()
+        ui.tool_running = True
+        ui.tool_stop_event = threading.Event()
+        ui.screenshot_stop_event = None
+        ui.screenshot_button = SimpleNamespace(disabled=False)
+        ui.screenshot_series_button = SimpleNamespace(disabled=False)
+        ui.screenshot_status = SimpleNamespace(visible=False)
+        ui.settings = dict(DEFAULT_SETTINGS)
+        ui._selected_mumu = lambda: TARGETS[1]
+        ui._safe_update = Mock()
+        ui.page = SimpleNamespace(run_thread=Mock())
+
+        await ui._toggle_tool_screenshots()
+        self.assertTrue(ui.screenshot_status.visible)
+        _, _, target, stop, continuous = ui.page.run_thread.call_args.args
+        self.assertEqual(target, TARGETS[1])
+        self.assertTrue(continuous)
+        self.assertEqual(ui.screenshot_series_button.content, "停止连续截图")
+        await ui._toggle_tool_screenshots()
+        self.assertTrue(stop.is_set())
+        self.assertTrue(ui.screenshot_series_button.disabled)
+        self.assertFalse(ui.tool_stop_event.is_set())
+        ui._apply_tool_capture_finished(stop, "module/截图/本次截图", None)
+        self.assertIn("本次截图", ui.screenshot_status.value)
+        self.assertFalse(ui.screenshot_series_button.disabled)
+
+        await ui._take_tool_screenshot()
+        self.assertFalse(ui.page.run_thread.call_args.args[-1])
+        self.assertTrue(ui.screenshot_series_button.disabled)
 
 
 class ParallelToolUiTests(TestCase):

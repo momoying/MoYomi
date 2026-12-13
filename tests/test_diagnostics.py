@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -72,6 +73,46 @@ class ErrorScreenshotTests(unittest.TestCase):
                 for path, frame in zip(paths, expected):
                     decoded = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
                     np.testing.assert_array_equal(decoded, frame)
+
+    def test_manual_capture_stops_without_saving_an_inflight_frame(self):
+        stop = threading.Event()
+        first = np.full((3, 5, 3), 30, dtype=np.uint8)
+        second = np.full_like(first, 60)
+        attempts = iter((first, second, None))
+
+        def capture():
+            frame = next(attempts)
+            if frame is None:
+                stop.set()
+                return np.full_like(first, 90)
+            return frame
+
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(automation, "__file__", str(Path(temp_dir) / "automation.py")),
+            patch.dict(automation.config, screenshot_speed=.5),
+            patch.object(automation, "take_screenshot", side_effect=capture),
+            patch.object(stop, "wait", return_value=False) as wait,
+        ):
+            directory = automation.capture_screenshots(stop_event=stop)
+            paths = sorted(directory.glob("*.png"))
+            self.assertEqual([path.name for path in paths], ["00001.png", "00002.png"])
+            self.assertEqual(wait.call_count, 2)
+            for path, frame in zip(paths, (first, second)):
+                decoded = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+                np.testing.assert_array_equal(decoded, frame)
+
+    def test_single_capture_takes_one_fresh_frame_without_waiting(self):
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(automation, "__file__", str(Path(temp_dir) / "automation.py")),
+            patch.object(automation, "take_screenshot", return_value=np.zeros((3, 5, 3), dtype=np.uint8)) as capture,
+            patch.object(automation.time, "sleep") as sleep,
+        ):
+            directory = automation.capture_screenshots(single=True)
+            self.assertEqual([path.name for path in directory.iterdir()], ["00001.png"])
+        capture.assert_called_once_with()
+        sleep.assert_not_called()
 
     def test_failure_reporting_does_not_request_new_frame(self):
         backend = _Backend(captured="fresh")
