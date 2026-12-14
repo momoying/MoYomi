@@ -22,6 +22,24 @@ TZ = timezone(timedelta(hours=8))
 
 
 class AccountCardResultTests(unittest.TestCase):
+    def test_ordinary_completion_is_short_before_and_after_refresh(self):
+        now = datetime(2026, 8, 12, 10, tzinfo=TZ)
+        state = state_store._empty_system_state()
+        key = ("角色一", "IOS")
+        page = DailyPageMixin()
+        page.cards = {key: AccountCardView(*key, state, now)}
+        page._apply_task_visibility = page._refresh_task_summary = lambda: None
+        event = dict(type="task_completed", account=key[0], system=key[1], task="liked",
+                     detail="同区好友、跨区好友各 1 位已点赞")
+        page._apply_controller_event(event)
+        self.assertEqual(page.cards[key].task_views["liked"].detail.value, "已完成")
+        state_store.record_task_completion("liked", state, now)
+        self.assertEqual(AccountCardView(*key, state, now).task_views["liked"].detail.value, "已完成")
+        page._apply_controller_event(dict(event, warning="需检查"))
+        self.assertEqual(page.cards[key].task_views["liked"].detail.value, "需检查")
+        page._apply_controller_event(dict(event, task=controller.BOUNTY_TASK, detail="普勾（同）"))
+        self.assertEqual(page.cards[key].task_views[controller.BOUNTY_TASK].detail.value, "普勾（同）")
+
     def test_overall_status_distinguishes_completed_unavailable_and_mixed(self):
         now = datetime(2026, 8, 14, 10, 0, tzinfo=TZ)
         card = AccountCardView("角色一", "IOS", state_store._empty_system_state(), now)
@@ -29,18 +47,18 @@ class AccountCardResultTests(unittest.TestCase):
         for view in card.task_views.values():
             view.set_status("done", "已完成")
         card.refresh_overall()
-        self.assertEqual(card.status_text.value, "当前任务全部完成")
+        self.assertEqual(card.status_text.value, "全部完成")
         self.assertEqual(card.status_text.color, COLORS["done"])
 
         for view in card.task_views.values():
             view.set_status("disabled", "已禁用")
         card.refresh_overall()
-        self.assertEqual(card.status_text.value, "当前无可执行任务")
+        self.assertEqual(card.status_text.value, "无可执行任务")
         self.assertEqual(card.status_text.color, COLORS["muted"])
 
         next(iter(card.task_views.values())).set_status("done", "已完成")
         card.refresh_overall()
-        self.assertEqual(card.status_text.value, "当前无待执行任务")
+        self.assertEqual(card.status_text.value, "无待办")
         self.assertEqual(card.status_text.color, COLORS["muted"])
 
     def test_empty_card_collapses_and_restores_with_visibility_switch(self):
@@ -58,7 +76,7 @@ class AccountCardResultTests(unittest.TestCase):
         self.assertTrue(card.control.visible)
         self.assertFalse(card.task_grid.visible)
         self.assertFalse(card.task_divider.visible)
-        self.assertEqual(card.status_text.value, "当前无可执行任务")
+        self.assertEqual(card.status_text.value, "无可执行任务")
 
         page.hide_unavailable_tasks.value = False
         DailyPageMixin._apply_task_visibility(page)
@@ -138,6 +156,11 @@ class AccountCardResultTests(unittest.TestCase):
         DailyPageMixin._refresh_task_summary(page)
 
         self.assertFalse(page.important_summary_text.visible)
+        self.assertEqual(page.important_filter_button.bgcolor, "transparent")
+        page.show_important_only = True
+        DailyPageMixin._refresh_task_summary(page)
+        self.assertEqual(page.important_filter_button.content, "显示全部")
+        self.assertEqual(page.important_filter_button.bgcolor, COLORS["active"])
         self.assertEqual(len(page.important_results_chips.controls), 2)
         self.assertEqual(
             [chip.content.value for chip in page.important_results_chips.controls],

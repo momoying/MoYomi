@@ -1,6 +1,7 @@
 """并行任务使用模拟设备和同步栅栏，不访问真实 MuMu。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import queue
 import threading
 from types import SimpleNamespace
@@ -186,31 +187,67 @@ class ScreenshotToolUiTests(IsolatedAsyncioTestCase):
         ui.tool_running = True
         ui.tool_stop_event = threading.Event()
         ui.screenshot_stop_event = None
-        ui.screenshot_button = SimpleNamespace(disabled=False)
-        ui.screenshot_series_button = SimpleNamespace(disabled=False)
-        ui.screenshot_status = SimpleNamespace(visible=False)
         ui.settings = dict(DEFAULT_SETTINGS)
         ui._selected_mumu = lambda: TARGETS[1]
         ui._safe_update = Mock()
         ui.page = SimpleNamespace(run_thread=Mock())
+        ui._build_capture_controls()
+        self.assertFalse(ui.screenshot_result.visible)
+        self.assertIn("实例 1", ui.screenshot_button.tooltip)
 
         await ui._toggle_tool_screenshots()
+        ui._selected_mumu = lambda: TARGETS[0]
+        ui._build_capture_controls()
+        self.assertTrue(ui.screenshot_button.disabled)
+        self.assertIn("实例 1", ui.screenshot_status.value)
         self.assertTrue(ui.screenshot_status.visible)
         _, _, target, stop, continuous = ui.page.run_thread.call_args.args
         self.assertEqual(target, TARGETS[1])
         self.assertTrue(continuous)
         self.assertEqual(ui.screenshot_series_button.content, "停止连续截图")
         await ui._toggle_tool_screenshots()
+        ui._build_capture_controls()
+        await ui._toggle_tool_screenshots()
+        ui.page.run_thread.assert_called_once()
+        self.assertIn("正在停止", ui.screenshot_status.value)
         self.assertTrue(stop.is_set())
         self.assertTrue(ui.screenshot_series_button.disabled)
         self.assertFalse(ui.tool_stop_event.is_set())
         ui._apply_tool_capture_finished(stop, "module/截图/本次截图", None)
+        ui._build_capture_controls()
+        self.assertTrue(ui.screenshot_result.visible)
+        self.assertTrue(ui.screenshot_folder.visible)
+        with patch("os.startfile", create=True) as opened:
+            await ui._open_capture_directory(None)
+            opened.assert_called_once_with(Path("module/截图/本次截图"))
         self.assertIn("本次截图", ui.screenshot_status.value)
         self.assertFalse(ui.screenshot_series_button.disabled)
 
+        previous_timer = ui._capture_hide_timer
         await ui._take_tool_screenshot()
+        self.assertTrue(previous_timer.cancelled())
+        ui._build_capture_controls()
+        self.assertFalse(ui.screenshot_folder.visible)
+        ui._apply_tool_capture_finished(stop, None, "过期")
+        self.assertIn("正在截图", ui.screenshot_status.value)
         self.assertFalse(ui.page.run_thread.call_args.args[-1])
         self.assertTrue(ui.screenshot_series_button.disabled)
+        ui._apply_tool_capture_finished(ui.screenshot_stop_event, None, "设备断开")
+        ui._build_capture_controls()
+        self.assertIn("设备断开", ui.screenshot_status.value)
+        self.assertFalse(ui.screenshot_button.disabled)
+
+        await ui._take_tool_screenshot()
+        with patch("ui_app.pages.tools.asyncio.get_running_loop") as loop:
+            ui._apply_tool_capture_finished(ui.screenshot_stop_event, Path("shots/00001.png"), None)
+            loop.return_value.call_later.assert_called_once_with(4, ui._hide_capture_result)
+            self.assertTrue(ui.screenshot_result.visible)
+            ui._build_capture_controls()
+            loop.return_value.call_later.call_args.args[1]()
+        self.assertFalse(ui.screenshot_result.visible)
+        self.assertFalse(ui.screenshot_folder.visible)
+        ui._build_capture_controls()
+        self.assertFalse(ui.screenshot_result.visible)
 
 
 class ParallelToolUiTests(TestCase):

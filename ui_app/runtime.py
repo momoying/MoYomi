@@ -19,13 +19,23 @@ import flet as ft
 import main as controller
 from module.appearance import DEFAULT_ACCENT, extract_monet_palette
 from module.notifications import clear_project_sendkey, get_serverchan_sendkey, set_project_sendkey
-from tasks.RokuDo.assets import TEMPLATE_LABELS
 from ui_app.constants import *
 from ui_app.settings_store import *
 from ui_app.components import *
 
 
 LOG_TEXT_SIZE = 14
+
+# 队列和收尾由页面事件展示，命令行的同义提示无需再显示一次。
+_DAILY_EVENT_ECHOES = {
+    "待执行队列：", "待执行周常队列：",
+    "当前没有到期任务，无需登录任何账号", "当前没有到期周常任务，无需登录任何账号",
+    "Daily 中控已安全停止", "周常中控已安全停止",
+    "全部账号与系统的到期任务已处理完成", "全部账号与系统的到期周常任务已处理完成",
+}
+_DAILY_PREFIX = re.compile(
+    r"^(?:(\d{2}:\d{2}:\d{2}) )?\[(INFO|WARN|ERROR|SUCCESS|VISION|ACTION|DEBUG)\] "
+)
 
 
 class UiRuntimeMixin:
@@ -92,14 +102,34 @@ class UiRuntimeMixin:
 
     def _append_log_now(self, level: str, message: str) -> None:
         """仅由页面事件循环调用。"""
-        standardized = re.match(
-            r"^\d{2}:\d{2}:\d{2} \[(INFO|WARN|ERROR|SUCCESS|VISION|ACTION|DEBUG)\] ",
-            message,
-        )
-        if standardized:
-            level = standardized.group(1)
+        message = message.strip()
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        prefix = _DAILY_PREFIX.match(message)
+        if prefix:
+            timestamp = prefix.group(1) or timestamp
+            level = prefix.group(2)
+            message = message[prefix.end():].removeprefix("[UI] ").removeprefix("[中控]").strip()
         elif "[ERROR]" in message:
             level = "ERROR"
+        if not message or (level == "INFO" and message in _DAILY_EVENT_ECHOES):
+            return
+        if level == "INFO":
+            if message.startswith("===== ") and message.endswith(" ====="):
+                message = message[6:-6]
+            elif "完成时间已写入: " in message:
+                task, _, _ = message.partition("完成时间已写入: ")
+                if task in controller.TASK_LABELS.values():
+                    level, message = "SUCCESS", f"{task} · 已完成"
+            elif message.startswith("["):
+                # 已有任务名的行只保留一次名称，保留区服、数量和异常上下文。
+                source, sep, body = message.partition("] ")
+                task = source[1:].split("/", 1)[0]
+                if sep and task in controller.TASK_LABELS.values():
+                    if body.startswith(f"开始{task}任务"):
+                        extra = re.sub(r"，截图间隔 [\d.]+ 秒$", "", body[len(task) + 4:])
+                        message = f"[{task}] 开始{extra}"
+                    elif body == f"{task}任务完成，已返回庭院":
+                        message = f"[{task}] 已返回庭院"
         color = {
             "INFO": COLORS["text"],
             "ERROR": COLORS["error"],
@@ -108,10 +138,8 @@ class UiRuntimeMixin:
             "VISION": COLORS["active"],
             "ACTION": COLORS["done"],
         }.get(level, COLORS["muted"])
-        rendered = message
-        if not standardized:
-            timestamp = datetime.now().strftime("%H:%M:%S")
-            rendered = f"{timestamp} [{level}] [UI] {message}"
+        marker = {"WARN": "提醒 · ", "ERROR": "错误 · ", "DEBUG": "[DEBUG] "}.get(level, "")
+        rendered = f"{timestamp} {marker}{message}"
         self.log_view.controls.append(
             ft.Text(
                 rendered,
@@ -212,19 +240,10 @@ class UiRuntimeMixin:
                         elif event_type == "tool_log":
                             level, message = payload
                             self._append_tool_log_now(level, message)
-                        elif event_type == "rokudo_click":
-                            template, (x, y) = payload
-                            label = TEMPLATE_LABELS.get(template, template)
-                            self._append_tool_log_now(
-                                "INFO", f"模板 {label}，点击位置 ({x}, {y})",
-                                view=self.rokudo_log_view, source="六道之门",
-                            )
-                        elif event_type == "rokudo_timing":
-                            self._apply_rokudo_timing(*payload)
-                        elif event_type == "rokudo_touch":
-                            self._append_tool_log_now(
-                                "INFO", f"点岛触控使用 {payload}", view=self.rokudo_log_view, source="六道之门",
-                            )
+                        elif event_type == "rokudo":
+                            if payload[0] == "page" and not self.rokudo.stopping:
+                                self.tool_start_button.content = "停止"
+                            self.rokudo.event(*payload)
                         elif event_type == "controller_event":
                             self._apply_controller_event(payload)
                         elif event_type == "worker_finished":
@@ -249,9 +268,13 @@ class UiRuntimeMixin:
                         # 单条坏事件不能终止整个日志泵；继续处理后续日志。
                         self._append_ui_event_error(str(event_type), exc)
 
-                if changed:
+                tick = hasattr(self, "rokudo") and self.rokudo.tick()
+                if changed or (tick and getattr(self, "active_section", None) == "tools"):
                     try:
-                        self.page.update()
+                        if changed:
+                            self.page.update()
+                        else:
+                            self.page.update(self.rokudo.options)
                     except Exception as exc:
                         # 会话短暂断开或控件刷新失败时保留消费循环。
                         self._report_ui_exception("刷新日志面板", exc)

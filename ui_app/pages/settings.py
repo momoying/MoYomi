@@ -785,6 +785,8 @@ class SettingsPageMixin:
 
     def _update_mumu_status(self) -> None:
         selected = self._selected_mumu()
+        if hasattr(self, "screenshot_result"):
+            self._sync_capture_controls()
         port = selected["adb_port"].rsplit(":", 1)[-1] if selected else "未选择"
         version = updater.APP_VERSION_LABEL
         if version != "开发版":
@@ -1027,6 +1029,8 @@ class SettingsPageMixin:
                 self._safe_update()
                 return False
         try:
+            if hasattr(self, "rokudo"):
+                settings.update(self.rokudo.settings_values())
             if hasattr(self, "super_oni_primary"):
                 settings["super_oni_instances"] = [str(field.value) for field in
                     (self.super_oni_primary, self.super_oni_secondary) if field.value]

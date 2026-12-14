@@ -318,7 +318,7 @@ def _bounty_buttons(frame):
 
 
 def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callback=None,
-                   click_match=None, accept_bounty_magatama=False):
+                   click_match=None, accept_bounty_magatama=False, progress_callback=None):
     click_match = click_match or _click_match
     deadline = time.monotonic() + timeout
     island_clicked = previous is not None and previous[0] == "map"
@@ -342,6 +342,8 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
             return frame, True
 
         # 给前景弹窗留出独立预算，处理完再继续等待原来的页面。
+        if progress_callback:
+            progress_callback("bounty", True)
         start = time.monotonic()
         bounty_deadline = start + bounty_budget
         while buttons is not None:
@@ -359,7 +361,11 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
                 _wait(0, stop_event)
                 if not click_match(("bounty", None, (area,), template), click_callback):
                     return frame, False
+                if progress_callback:
+                    progress_callback("action", template)
 
+        if progress_callback:
+            progress_callback("bounty", False)
         elapsed = time.monotonic() - start
         bounty_budget -= elapsed
         deadline += elapsed
@@ -402,6 +408,8 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
                         if not click_match(retry_match, click_callback, point):
                             return None
                         retries += 1
+                        if progress_callback:
+                            progress_callback("retry", retry_match[3])
                     if island_clicked:
                         retry_at = None
                         if target is not None:
@@ -426,6 +434,8 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
                 _wait(0, stop_event)
                 if not click_match(cancel, click_callback):
                     return None
+                if progress_callback:
+                    progress_callback("action", "summon_cancel")
                 _wait(TRANSITION_RECHECK_DELAY, stop_event)
                 frame, cleared = capture()
                 if not cleared:
@@ -446,7 +456,7 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
 
 
 def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None, touch_callback=None,
-        accept_bounty_magatama=False):
+        accept_bounty_magatama=False, progress_callback=None):
     if type(max_runs) is not int or max_runs < 1:
         raise ValueError("最多通关次数必须为正整数")
     if stop_event is not None and stop_event.is_set():
@@ -493,7 +503,8 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
             automation.config["screenshot_speed"] = _poll_interval(expected, previous)
             match = _wait_for_page(expected, timeout, stop_event,
                                    previous=previous, click_callback=click_callback, click_match=click_match,
-                                   accept_bounty_magatama=accept_bounty_magatama)
+                                   accept_bounty_magatama=accept_bounty_magatama,
+                                   progress_callback=progress_callback)
             if match is None:
                 return False
             page, node, _, _ = match
@@ -506,8 +517,12 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
                     total_elapsed += elapsed
                     if timing_callback is not None:
                         timing_callback(elapsed, total_elapsed / timed_runs, timed_runs)
+                if progress_callback:
+                    progress_callback("completed", completed)
                 if completed == max_runs:
                     return True
+            if progress_callback:
+                progress_callback("page", page, node)
             if node or page in PAGE_NODES:
                 set_stage(node or PAGE_NODES[page])
             elif page in START_PAGES:
@@ -521,6 +536,8 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
             _wait(click_delay, stop_event)
             if not click_match(match, click_callback):
                 return False
+            if progress_callback:
+                progress_callback("action", page, node)
             if page == "start":
                 opened_from_entry = True
             elif page == "lineup" and opened_from_entry:

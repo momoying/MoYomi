@@ -131,6 +131,14 @@ class AssistantDashboard(
         self.important_filter_button = ft.Button(
             content="只看有结果",
             icon=ft.Icons.FILTER_ALT_ROUNDED,
+            height=30,
+            style=ft.ButtonStyle(
+                elevation=0, shadow_color="transparent", icon_size=16,
+                padding=ft.Padding.symmetric(horizontal=12),
+                shape=ft.RoundedRectangleBorder(radius=7),
+                text_style=ft.TextStyle(size=13, weight=ft.FontWeight.W_500),
+                overlay_color={ft.ControlState.HOVERED: "#16FFFFFF", ft.ControlState.PRESSED: "#26FFFFFF"},
+            ),
             tooltip="只显示发现勾协或蓝票的角色",
             on_click=self.toggle_important_filter,
         )
@@ -692,7 +700,6 @@ class AssistantDashboard(
         self.load_update_result()
         self.refresh_cards()
         self._refresh_schedule_summary()
-        self.append_log("INFO", "中控台已启动，等待执行")
         self.page.run_task(self._ui_update_pump)
         self.page.run_task(self._schedule_pump)
         self.page.run_task(self._startup_update_check)

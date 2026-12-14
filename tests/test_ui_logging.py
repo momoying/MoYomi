@@ -8,6 +8,7 @@ from unittest.mock import Mock
 from types import SimpleNamespace
 
 import ui
+from ui_app.rokudo_panel import RokudoPanel
 
 
 class _FakePage:
@@ -61,31 +62,28 @@ class UiLogPumpTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(("INFO", "still visible"), dashboard.rendered_logs)
 
-    async def test_rokudo_click_uses_standard_log_prefix_and_chinese_template(self) -> None:
+    async def test_rokudo_log_always_includes_touch_and_click_details(self) -> None:
         dashboard = _dashboard_harness()
-        del dashboard._append_tool_log_now
-        dashboard.settings = {}
-        dashboard.tool_log_sequence = 0
-        dashboard.tool_log_view = SimpleNamespace(controls=[])
-        dashboard.rokudo_log_view = SimpleNamespace(controls=[])
-        dashboard.ui_queue.put(("rokudo_click", ("normal_node", (1040, 361))))
-
+        panel = dashboard.rokudo = RokudoPanel({"rokudo_max_runs": 3, "log_max_lines": 3}, Mock())
+        panel.begin()
+        dashboard.ui_queue.put(("rokudo", ("touch", "Minitouch")))
+        dashboard.ui_queue.put(("rokudo", ("click", "normal_node", (1040, 361))))
+        dashboard.ui_queue.put(("rokudo", ("action", "map", "鏖战")))
         await self._run_pump_briefly(dashboard)
-
-        [line] = dashboard.rokudo_log_view.controls
-        self.assertRegex(
-            line.value, r"^\d{2}:\d{2}:\d{2} \[INFO\] \[六道之门\] 模板 鏖战岛，点击位置 \(1040, 361\)$",
-        )
-        self.assertEqual(dashboard.tool_log_view.controls, [])
+        self.assertEqual(panel.log.controls[-1].controls[-1].value, "前往鏖战之岛")
+        self.assertEqual(len(panel.log.controls), 3)
+        self.assertEqual(panel.log.controls[0].controls[-1].value, "点岛触控使用 Minitouch")
+        self.assertEqual(panel.log.controls[-2].controls[-1].value, "模板 鏖战岛，点击位置 (1040, 361)")
 
     async def test_rokudo_timing_updates_the_panel(self) -> None:
         dashboard = _dashboard_harness()
-        dashboard.rokudo_timing = SimpleNamespace(value="")
-        dashboard.ui_queue.put(("rokudo_timing", (62.8, 30.3, 2)))
-
+        panel = dashboard.rokudo = RokudoPanel({"rokudo_max_runs": 4}, Mock())
+        panel.begin()
+        for payload in [("completed", 1), ("timing", 62.8, 62.8, 1), ("completed", 2)]:
+            dashboard.ui_queue.put(("rokudo", payload))
         await self._run_pump_briefly(dashboard)
-
-        self.assertEqual(dashboard.rokudo_timing.value, "上局用时 1 分 02 秒  ·  平均用时 30 秒（2 局）")
+        self.assertEqual(panel.count.value, "2 / 4")
+        self.assertEqual([v.value for v in panel.values[1:]], ["01:02", "01:02", "约 3 分钟"])
 
     async def test_page_update_failure_does_not_stop_pump(self) -> None:
         dashboard = _dashboard_harness(fail_first_update=True)
@@ -119,7 +117,7 @@ class UiWorkerFinishedTests(unittest.TestCase):
         self.assertTrue(dashboard.start_button.disabled)
         self.assertEqual(dashboard.start_button.content, "停止中")
         card.set_phase.assert_called_once_with("warning", "等待当前登录或任务完成")
-        self.assertTrue(any("等待当前登录或任务执行结束" in message for _, message in logs))
+        self.assertIn(("WARN", "停止中，等待当前操作结束"), logs)
         self.assertFalse(any("已安全停止" in message for _, message in logs))
 
     def test_failure_rebuilds_cards_and_clears_transient_current_task(self) -> None:
@@ -151,10 +149,23 @@ class UiWorkerFinishedTests(unittest.TestCase):
         self.assertIsNone(dashboard.current_key)
         self.assertEqual(refreshes, [False])
         self.assertEqual(disabled_states, [False])
-        self.assertTrue(any(level == "ERROR" and "界面已复位" in msg for level, msg in logs))
+        self.assertIn(("ERROR", "本轮执行失败"), logs)
 
 
 class UiLogRenderingTests(unittest.TestCase):
+    def test_daily_log_removes_duplicated_headers_and_preserves_diagnostics(self):
+        dashboard = SimpleNamespace(settings={}, log_view=SimpleNamespace(controls=[]))
+        for message in ("10:05:30 [INFO] [中控] 待执行队列：", "10:05:32 [INFO] [中控] ",
+                        "10:05:33 [INFO] [领取邮件] 开始领取", "[WARN] 未找到领取按钮",
+                        "[ERROR] 模拟器断开", "10:05:34 [INFO] [中控] 领取邮件完成时间已写入: 123",
+                        "10:05:35 [INFO] [好友点赞/进入好友页] 开始好友点赞任务（同区好友 1 位），截图间隔 0.5 秒"):
+            ui.AssistantDashboard._append_log_now(dashboard, "INFO", message)
+        lines = [line.value for line in dashboard.log_view.controls]
+        self.assertEqual(lines[0], "10:05:33 [领取邮件] 开始领取")
+        self.assertEqual([line[9:] for line in lines[1:]],
+                         ["提醒 · 未找到领取按钮", "错误 · 模拟器断开", "领取邮件 · 已完成",
+                          "[好友点赞] 开始（同区好友 1 位）"])
+
     def test_debug_lines_are_not_wrapped_with_another_timestamp(self):
         dashboard = SimpleNamespace(
             settings={}, log_view=SimpleNamespace(controls=[]),

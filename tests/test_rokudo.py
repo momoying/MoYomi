@@ -132,13 +132,17 @@ class RokuDoTests(TestCase):
                     patch.object(rokudo.DEVICE, "click", return_value=True) as click,
                 ):
                     on_click = Mock()
+                    progress = Mock()
                     found = rokudo._wait_for_page(
                         rokudo.ROUTE_PAGES, .2, None, click_callback=on_click,
-                        accept_bounty_magatama=accept_magatama,
+                        accept_bounty_magatama=accept_magatama, progress_callback=progress,
                     )
 
                 self.assertEqual(found[:2], ("map", "神秘"))
                 first_template = "bounty_accept" if accept_magatama else "bounty_reject"
+                self.assertEqual([item.args for item in progress.call_args_list], [
+                    ("bounty", True), ("action", first_template), ("action", "bounty_reject"), ("bounty", False),
+                ])
                 self.assertEqual([item.args[0] for item in on_click.call_args_list], [first_template, "bounty_reject"])
                 self.assertEqual(click.call_count, 2)
                 for tap, area in zip(click.call_args_list, (accept_area if accept_magatama else reject_area, reject_area)):
@@ -274,6 +278,7 @@ class RokuDoTests(TestCase):
             with self.subTest(entry=entry):
                 passes = iter((*full_run[full_run.index(entry):], *full_run, *full_run, "start"))
                 timing = Mock()
+                progress = Mock()
                 clock = [0.0, 100.0, 120.0, 160.0]
                 expected_timings = [(100.0, 100.0, 1), (40.0, 70.0, 2)]
                 if entry == "start":
@@ -292,7 +297,8 @@ class RokuDoTests(TestCase):
                     patch.object(rokudo, "_wait"),
                     patch.object(rokudo.time, "monotonic", side_effect=clock),
                 ):
-                    self.assertTrue(rokudo.run(3, timing_callback=timing))
+                    self.assertTrue(rokudo.run(3, timing_callback=timing, progress_callback=progress))
+                self.assertEqual([c.args[1] for c in progress.call_args_list if c.args[0] == "completed"], [1, 2, 3])
                 self.assertEqual([call.args for call in timing.call_args_list], expected_timings)
 
     def test_boss_uses_blessing_before_opening_final_reward(self):

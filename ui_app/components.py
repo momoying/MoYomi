@@ -109,23 +109,8 @@ class AccountCardView:
                     if not controller.task_is_due(task_name, system_state, now, region=region)
                 }
             elif task_name == controller.HEART_TEAM_TASK:
-                role = controller.heart_team_role(system_state)
-                role_label = controller.HEART_TEAM_ROLE_DETAILS.get(
-                    role,
-                    "身份未配置",
-                )
-                completed_detail = (
-                    f"{role_label} · "
-                    + (
-                        "本轮补存已完成"
-                        if role == "member"
-                        else "今日战斗已完成"
-                    )
-                )
-                if role == "member":
+                if controller.heart_team_role(system_state) == "member":
                     completed_warning = system_state[task_name].get("reserve_warning")
-                    if completed_warning:
-                        completed_detail = completed_warning
             task_view = TaskStatusView(
                 task_name,
                 due_count,
@@ -324,13 +309,13 @@ class AccountCardView:
         elif "active" in task_statuses:
             self.set_phase("active", "正在执行")
         elif "warning" in task_statuses:
-            self.set_phase("warning", "已完成，部分结果需关注")
+            self.set_phase("warning", "有结果需确认")
         elif task_statuses and task_statuses <= {"done"}:
-            self.set_phase("done", "当前任务全部完成")
+            self.set_phase("done", "全部完成")
         elif task_statuses <= {"unavailable", "disabled"}:
-            self.set_phase("unavailable", "当前无可执行任务")
+            self.set_phase("unavailable", "无可执行任务")
         elif task_statuses <= {"done", "unavailable", "disabled"}:
-            self.set_phase("unavailable", "当前无待执行任务")
+            self.set_phase("unavailable", "无待办")
         else:
             self.set_phase("pending", "等待进入队列")
 
@@ -372,10 +357,7 @@ class TaskStatusView:
         self.detail = ft.Text(
             detail
             if (due_count or not available or not enabled)
-            else (
-                completed_detail
-                or ("已完成" if task_name == controller.COOP_REWARD_TASK else "当前周期已完成")
-            ),
+            else (completed_detail or "已完成"),
             size=10,
             color=COLORS["muted"],
             max_lines=2 if task_name in {controller.MERCHANT_TASK, controller.CONSIGNMENT_HOUSE_TASK} else 1,

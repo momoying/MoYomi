@@ -553,17 +553,18 @@ class DailyPageMixin:
                 datetime.now().astimezone(),
             )
             scope = "悬赏和奸商" if merchant_open else "悬赏"
-            self.important_summary_text.value = f"当前没有需要关注的{scope}结果"
+            self.important_summary_text.value = f"暂无{scope}结果"
             self.important_summary_text.color = COLORS["muted"]
             self.important_summary_text.visible = True
             if hasattr(self, "important_results_chips"):
                 self.important_results_chips.controls.clear()
-        self.important_filter_button.content = (
-            "显示全部" if self.show_important_only else "只看有结果"
-        )
-        self.important_filter_button.bgcolor = (
-            COLORS["active_bg"] if self.show_important_only else None
-        )
+        active = self.show_important_only
+        button = self.important_filter_button
+        button.content = "显示全部" if active else "只看有结果"
+        button.icon = ft.Icons.FILTER_ALT_OFF_ROUNDED if active else ft.Icons.FILTER_ALT_ROUNDED
+        button.tooltip = "显示全部角色" if active else "只显示发现勾协或蓝票的角色"
+        button.color = "#07111F" if active else COLORS["active"]
+        button.bgcolor = COLORS["active"] if active else "transparent"
 
 
     def toggle_important_filter(self, _event: Any = None) -> None:
@@ -579,12 +580,7 @@ class DailyPageMixin:
         if self.running:
             return
         if self.refresh_cards():
-            status_file = (
-                "config/weekly_account_status.json"
-                if self.task_mode == controller.WEEKLY_MODE
-                else "config/account_status.json"
-            )
-            self.append_log("INFO", f"已重新读取 {status_file}")
+            self.append_log("INFO", "状态已刷新")
 
 
     def _apply_task_visibility(self) -> None:
@@ -625,8 +621,6 @@ class DailyPageMixin:
         if self.task_mode == controller.WEEKLY_MODE:
             self.show_important_only = False
         self.refresh_cards(update=False)
-        label = "周常" if self.task_mode == controller.WEEKLY_MODE else "日常"
-        self.append_log("INFO", f"已切换到{label}任务")
         self._safe_update()
 
 
@@ -910,7 +904,7 @@ class DailyPageMixin:
             f"单任务运行中 · {run_label}" if selected_task else f"{run_label}任务运行中"
         )
         self.settings_message.value = ""
-        self.append_log("INFO", f"开始生成{run_label}待执行队列")
+        self.append_log("INFO", f"开始 · {run_label}")
         self._safe_update()
         self.page.run_thread(self._controller_worker)
 
@@ -923,7 +917,7 @@ class DailyPageMixin:
         self.start_button.content = "停止中"
         if self.current_key in self.cards:
             self.cards[self.current_key].set_phase("warning", "等待当前登录或任务完成")
-        self.append_log("WARN", "已请求安全停止，等待当前登录或任务执行结束；不会启动后续任务")
+        self.append_log("WARN", "停止中，等待当前操作结束")
         self._safe_update()
 
 
@@ -997,14 +991,11 @@ class DailyPageMixin:
         self.current_key = None
         self.refresh_cards(update=False)
         if stopped:
-            self._append_log_now("WARN", "当前调用已结束，本轮任务已安全停止")
+            self._append_log_now("WARN", "已停止")
         elif success:
-            self._append_log_now("SUCCESS", "本轮到期任务已处理完成")
+            self._append_log_now("SUCCESS", "本轮结束")
         else:
-            self._append_log_now(
-                "ERROR",
-                "本轮执行失败，运行态界面已复位；错误详情请查看上方日志",
-            )
+            self._append_log_now("ERROR", "本轮执行失败")
 
 
     def handle_controller_event(self, event: dict[str, Any]) -> None:
@@ -1021,8 +1012,7 @@ class DailyPageMixin:
 
         if event_type == "queue_built":
             queue = event.get("queue", [])
-            unit = "个账号/系统/区服组合" if event.get("task_mode") == controller.WEEKLY_MODE else "个账号/系统"
-            self._append_log_now("INFO", f"待执行队列共 {len(queue)} {unit}")
+            self._append_log_now("INFO", f"待执行 · {len(queue)} 组" if queue else "暂无待办")
         elif event_type == "account_started" and card is not None:
             self.current_key = key
             card.set_phase("active", "正在切换账号")
@@ -1067,10 +1057,10 @@ class DailyPageMixin:
                 card.set_weekly_result(event.get("region", controller.SAME_REGION), event["result"])
             else:
                 warning = event.get("warning")
-                default_detail = "已完成" if task_name == controller.COOP_REWARD_TASK else "本轮已完成"
+                result_detail = event.get("detail") if task_name == controller.BOUNTY_TASK else None
                 card.task_views[task_name].set_status(
                     "warning" if warning else "done",
-                    warning or event.get("detail") or default_detail,
+                    warning or result_detail or "已完成",
                 )
             if task_name == controller.BOUNTY_TASK:
                 bounty_style = BOUNTY_HIGHLIGHT_STYLES.get(event.get("result"))
