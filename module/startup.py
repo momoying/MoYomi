@@ -23,6 +23,7 @@ from module.assets import StartupAssets, StartupMatchSpec as MatchSpec
 from module.diagnostics import capture_error_screenshot
 from module.logging import TaskLogger
 from module.task_execution import in_task_call, report_failure
+from tasks.Account.sign import has_landing_user_center
 
 
 ASSETS = StartupAssets
@@ -160,7 +161,7 @@ def _blocked(reason: str, frame=None, stage: str = "blocked") -> RecoveryResult:
 def _wait_for_known_frame(
     recovery_deadline: float,
 ) -> Tuple[Optional[object], Optional[object]]:
-    """加载画面最多容错 5 秒；出现任一已知模板后交回主循环处理。"""
+    """加载画面最多容错 5 秒；确认已知页面后交回主循环处理。"""
     grace_deadline = min(
         recovery_deadline,
         time.monotonic() + UNKNOWN_STATE_GRACE_SECONDS,
@@ -184,6 +185,8 @@ def _wait_for_known_frame(
                     f"匹配分数 {score:.3f}，继续恢复"
                 )
                 return frame, last_frame
+        if has_landing_user_center(frame):
+            return frame, last_frame
     return None, last_frame
 
 
@@ -296,6 +299,14 @@ def recover_to_login(
             time.sleep(SCREENSHOT_INTERVAL)
             continue
 
+        score, rect = _match(frame, "switch_account")
+        if rect is not None:
+            print(f"检测到切换账号，匹配分数 {score:.3f}")
+            steps += 1
+            if not _click_and_confirm("switch_account", "切换账号", rect):
+                return _blocked("点击切换账号后界面未变化", frame, "click_failed")
+            continue
+
         score, rect = _match(frame, "login")
         if rect is not None:
             print(f"启动恢复完成：已在账号登录页，匹配分数 {score:.3f}")
@@ -345,6 +356,13 @@ def recover_to_login(
                     frame,
                     "reward_popup_failed",
                 )
+            continue
+
+        if has_landing_user_center(frame):
+            print("识别到进入游戏落地页，打开右侧用户中心")
+            steps += 1
+            _click_rect(ASSETS.C_LANDING_USER_CENTER.area, "登录落地页用户中心")
+            time.sleep(SCREENSHOT_INTERVAL)
             continue
 
         action_taken = False

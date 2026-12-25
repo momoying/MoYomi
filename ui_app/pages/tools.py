@@ -473,12 +473,27 @@ class ToolsPageMixin:
     def _show_rokudo_panel(self):
         visible = self.active_tool == "rokudo"
         self.rokudo.show(visible)
+        self.duel_options.visible = self.active_tool == "duel_drop"
         self.standard_tool_status.visible = self.tool_log_view.visible = not visible
 
     def _build_tools_page(self) -> ft.Control:
         capture_actions = self._build_capture_controls()
         if not hasattr(self, "rokudo"):
             self.rokudo = RokudoPanel(self.settings, self._save_ui_changes)
+            self.duel_target = ft.TextField(
+                value=str(self.settings.get("duel_target", "")), hint_text="输入目标分数",
+                keyboard_type=ft.KeyboardType.NUMBER, dense=True, width=168,
+                border=ft.InputBorder.NONE, border_radius=6, filled=True, fill_color="#10FFFFFF",
+                hover_color="transparent", text_size=14, color=COLORS["text"],
+                content_padding=ft.Padding.only(left=8, right=8, top=5),
+                height=34, text_vertical_align=.5,
+            )
+            self.duel_score = ft.Text("当前分数 —", size=15, color=COLORS["text"])
+            self.duel_record = ft.Text("0 胜 · 0 负", size=13, color=COLORS["muted"])
+            self.duel_options = ft.Column([
+                ft.Row([ft.Text("目标分数", size=14, expand=True), self.duel_target]),
+                ft.Row([self.duel_score, self.duel_record], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+            ], spacing=14)
         self.standard_tool_status = ft.Column([
             ft.Divider(height=8, color=COLORS["border"]),
             ft.Row([ft.Icon(ft.Icons.INFO_OUTLINE_ROUNDED, size=16, color=COLORS["active"]),
@@ -503,6 +518,7 @@ class ToolsPageMixin:
                     self.market_refresh_count_control,
                     self._build_super_oni_controls(),
                     self.rokudo.options,
+                    self.duel_options,
                     self._build_baigui_controls(),
                     self.standard_tool_status,
                 ],
@@ -626,7 +642,7 @@ class ToolsPageMixin:
             return
         if self.running:
             if self.active_tool == "rokudo":
-                self.rokudo.set_status("请先停止一键长草，再启动六道之门", "warning")
+                self.rokudo.show_issue("请先停止一键长草，再启动六道之门")
                 self._safe_update()
                 return
             self.append_tool_log("ERROR", "一键长草正在运行，不能同时启动小工具")
@@ -664,12 +680,20 @@ class ToolsPageMixin:
         if self.active_tool == "rokudo" and not self.rokudo.validate():
             self._safe_update()
             return
+        if self.active_tool == "duel_drop":
+            value = (self.duel_target.value or "").strip()
+            if not value.isdecimal() or len(value) > 5:
+                self.tool_status.value = "请输入 0 至 99999 的整数分数"
+                self.tool_status.color = COLORS["warning"]
+                self._safe_update()
+                return
+            self.duel_run_target = int(value)
         self.refresh_mumu_instances()
         if not self.save_settings():
             self.tool_status.value = "请先在设置页选择可用的 MuMu 实例"
             self.tool_status.color = COLORS["error"]
             if self.active_tool == "rokudo":
-                self.rokudo.set_status(self.settings_message.value or self.tool_status.value, "warning")
+                self.rokudo.show_issue(self.settings_message.value or self.tool_status.value)
             self._show_section("settings")
             return
 
@@ -698,6 +722,9 @@ class ToolsPageMixin:
         self.running_badge_text.value = f"{TOOL_LABELS[self.active_tool]}运行中"
         self.tool_status.value = f"{TOOL_LABELS[self.active_tool]}正在运行"
         self.tool_status.color = COLORS["active"]
+        if self.active_tool == "duel_drop":
+            self.duel_target.read_only = True
+            self._apply_duel_progress("识别大厅分数", None, 0, 0)
         if self.active_tool == "rokudo":
             self.rokudo.begin()
             self.tool_start_button.content = ft.Row([
@@ -706,6 +733,12 @@ class ToolsPageMixin:
         else:
             self.append_tool_log("INFO", f"准备启动{TOOL_LABELS[self.active_tool]}")
 
+
+    def _apply_duel_progress(self, stage, score, wins, losses):
+        self.duel_score.value = f"当前分数 {score if score is not None else '—'}"
+        self.duel_record.value = f"{wins} 胜 · {losses} 负"
+        if not self.tool_stop_event.is_set():
+            self.tool_status.value = stage
 
     def _signal_tool_stop(self) -> None:
         self.tool_stop_event.set()
@@ -804,6 +837,11 @@ class ToolsPageMixin:
                         preset_name=self.settings["baigui_preset_name"], return_home=self.settings["baigui_return_home"],
                         nickname=self.settings.get("baigui_nickname", ""),
                         progress_callback=lambda progress: self.ui_queue.put(("baigui_progress", dict(progress))),
+                    )
+                elif tool_name == "duel_drop":
+                    runner = lambda: module.run(
+                        target=self.duel_run_target, stop_event=self.tool_stop_event,
+                        progress_callback=lambda *values: self.ui_queue.put(("duel_progress", values)),
                     )
                 elif tool_name == "rokudo":
                     def publish(kind, *values):
@@ -909,6 +947,8 @@ class ToolsPageMixin:
         self.market_refresh_count_field.disabled = False
         if tool_name == "rokudo":
             self.rokudo.finish(success, stopped, reason, error_picture)
+        if tool_name == "duel_drop":
+            self.duel_target.read_only = False
         self._set_baigui_controls_disabled(False)
         self._set_super_oni_controls_disabled(False)
         if tool_name == "super_oni":
@@ -924,6 +964,7 @@ class ToolsPageMixin:
             self._append_tool_log_now("SUCCESS", f"{label}已安全停止")
         elif success:
             self.tool_status.value = {
+                "duel_drop": "已达目标，已返回斗技大厅",
                 "super_oni": "已刷满 50/50，已返回觉醒一层",
             }.get(tool_name, "运行结束")
             self.tool_status.color = COLORS["done"]

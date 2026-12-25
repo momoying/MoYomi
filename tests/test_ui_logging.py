@@ -62,17 +62,17 @@ class UiLogPumpTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(("INFO", "still visible"), dashboard.rendered_logs)
 
-    async def test_rokudo_log_always_includes_touch_and_click_details(self) -> None:
+    async def test_rokudo_log_includes_fallback_warning_and_click_details(self) -> None:
         dashboard = _dashboard_harness()
         panel = dashboard.rokudo = RokudoPanel({"rokudo_max_runs": 3, "log_max_lines": 3}, Mock())
         panel.begin()
-        dashboard.ui_queue.put(("rokudo", ("touch", "Minitouch")))
+        dashboard.ui_queue.put(("rokudo", ("touch", "Minitouch 不可用，改用 ADB")))
         dashboard.ui_queue.put(("rokudo", ("click", "normal_node", (1040, 361))))
         dashboard.ui_queue.put(("rokudo", ("action", "map", "鏖战")))
         await self._run_pump_briefly(dashboard)
         self.assertEqual(panel.log.controls[-1].controls[-1].value, "前往鏖战之岛")
         self.assertEqual(len(panel.log.controls), 3)
-        self.assertEqual(panel.log.controls[0].controls[-1].value, "点岛触控使用 Minitouch")
+        self.assertEqual(panel.log.controls[0].controls[-1].value, "Minitouch 不可用，改用 ADB")
         self.assertEqual(panel.log.controls[-2].controls[-1].value, "模板 鏖战岛，点击位置 (1040, 361)")
 
     async def test_rokudo_timing_updates_the_panel(self) -> None:

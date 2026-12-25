@@ -20,6 +20,7 @@ TOOL_MODULE_PATHS = {
     "market_sniper": TOOLS_DIR / "MarketSniper" / "market_sniper.py",
     "super_oni": TOOLS_DIR / "SuperOni" / "super_oni.py",
     "rokudo": TOOLS_DIR / "RokuDo" / "rokudo.py",
+    "duel_drop": TOOLS_DIR / "DuelDrop" / "duel_drop.py",
     "baigui": TOOLS_DIR / "Baigui" / "baigui.py",
 }
 
@@ -29,11 +30,13 @@ TOOL_LABELS = {
     "market_sniper": "抢商品",
     "super_oni": "超鬼王刷票",
     "rokudo": "六道之门",
+    "duel_drop": "斗技掉分",
     # 百鬼棋局仍在完善，始终保留在工具栏最右侧；新工具放在它前面。
     "baigui": "百鬼棋局",
 }
 
 TOOL_DESCRIPTIONS = {
+    "duel_drop": "从斗技大厅启动。匹配后自动退出战斗，回到大厅时分数不高于目标即停止。单场扣分可能使分数低于目标。",
     "rokudo": "自动挑战茨木路线，支持从开启页、继续页或探索途中启动。",
     "super_oni": "从觉醒一层界面启动，自动锁定阵容，按各实例选择设置觉醒加成；达到 50/50 后关闭使用的加成，返回觉醒一层停止。",
     "baigui": "操作当前账号，每次完成一局。六级金鱼姬（荒川）阵容，正常保留50金币，升至8阶再刷新；低于30血不留本金。",

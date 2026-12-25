@@ -1,7 +1,7 @@
 """截图回放与模拟设备验证，不连接或操作真实模拟器。"""
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import itertools
 from pathlib import Path
 import queue
@@ -544,6 +544,7 @@ class SuperOniUiTests(IsolatedAsyncioTestCase):
 
         ui._load_tool_module = Mock(return_value=SimpleNamespace(run=run))
         backend = SimpleNamespace(configure_runtime_paths=Mock(), configure_mumu_target=Mock(return_value=True),
+                                  touch_session=Mock(return_value=nullcontext()),
                                   reset_screenshot_backend=Mock())
         with patch("ui_app.tool_sessions.automation.create_session", return_value=backend):
             worker(slot, target, stop_event, settings)
@@ -582,4 +583,4 @@ class SuperOniUiTests(IsolatedAsyncioTestCase):
         self.assertIn("12 次", ui.super_oni_progress.value)
         self.assertIn("已返回觉醒一层", ui.super_oni_progress.value)
         ui.page.update.assert_called()
-        self.assertEqual(list(TOOL_LABELS)[-3:], ["super_oni", "rokudo", "baigui"])
+        self.assertEqual(list(TOOL_LABELS)[-4:], ["super_oni", "rokudo", "duel_drop", "baigui"])

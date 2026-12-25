@@ -311,6 +311,12 @@ class StartupAssets(TaskAssets):
         name="reward_outside_right",
     )
 
+    # 登录落地页右侧用户中心图标
+    C_LANDING_USER_CENTER = ClickAsset(
+        area=(1202, 218, 1250, 260),
+        name="landing_user_center",
+    )
+
     MATCH_THRESHOLD = 0.80
     REWARD_OUTSIDE_RIGHT_REGIONS = (C_REWARD_OUTSIDE_RIGHT.area,)
     SPECS = {}
@@ -325,7 +331,6 @@ class StartupAssets(TaskAssets):
     CLICK_ACTIONS = (
         ("courtyard_back", "一键返回庭院按钮"),
         ("sign_in_close", "签到弹窗关闭按钮"),
-        ("switch_account", "切换账号"),
         ("settings_center", "用户中心"),
         ("friend_close", "好友页关闭按钮"),
         ("bounty_close", "悬赏页关闭按钮"),

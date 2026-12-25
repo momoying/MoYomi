@@ -240,6 +240,8 @@ class UiRuntimeMixin:
                         elif event_type == "tool_log":
                             level, message = payload
                             self._append_tool_log_now(level, message)
+                        elif event_type == "duel_progress":
+                            self._apply_duel_progress(*payload)
                         elif event_type == "rokudo":
                             if payload[0] == "page" and not self.rokudo.stopping:
                                 self.tool_start_button.content = "停止"

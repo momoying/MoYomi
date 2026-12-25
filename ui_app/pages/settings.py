@@ -1031,6 +1031,8 @@ class SettingsPageMixin:
         try:
             if hasattr(self, "rokudo"):
                 settings.update(self.rokudo.settings_values())
+            if getattr(self, "active_tool", None) == "duel_drop" and hasattr(self, "duel_run_target"):
+                settings["duel_target"] = self.duel_run_target
             if hasattr(self, "super_oni_primary"):
                 settings["super_oni_instances"] = [str(field.value) for field in
                     (self.super_oni_primary, self.super_oni_secondary) if field.value]

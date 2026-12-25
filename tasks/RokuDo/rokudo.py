@@ -30,6 +30,9 @@ BOUNTY_RECHECK_DELAY = .5
 BOUNTY_TIMEOUT = 8.0
 RETRY_POINT_OFFSETS = (0, 1, -1)
 ISLAND_DOWNSAMPLE = 4
+# 1280×720 选岛页右上角小地图，含边缘缓冲。
+MINIMAP_LEFT = 1040
+MINIMAP_BOTTOM = 270
 ISLAND_SCALES = (1, .95, 1.05, .9, 1.1, .85, 1.15, .8, 1.2, .75, .7, .65, .6)
 ROUTE_PAGES = ("map", "boss")
 START_PAGES = ("start", "confirm", "lineup", "relic", "initial_buff")
@@ -156,7 +159,8 @@ def _match_island(strokes, reduced, asset, scale):
             _, score, _, (dx, dy) = cv2.minMaxLoc(comparison)
             if score >= asset.threshold:
                 px, py = left + x1 + dx, top + y1 + dy
-                if px < 1060 or py >= 265:
+                # 框的右边界不含在内。整个岛名都必须避开小地图。
+                if px + width <= MINIMAP_LEFT or py > MINIMAP_BOTTOM:
                     return score, (px, py, px + width, py + height)
         rx, ry = template.shape[1] // 4, template.shape[0] // 4
         response[max(0, y - ry):y + ry + 1, max(0, x - rx):x + rx + 1] = -1
@@ -178,6 +182,7 @@ def _map_node(frame, previous=None):
         _, node, _, _ = previous
         nodes = ((node, NODES[node]),)
     strokes = _island_strokes(frame[top:bottom, left:right])
+    strokes[:MINIMAP_BOTTOM + 1 - top, MINIMAP_LEFT - left:] = 0
     reduced = _shrink_island(strokes)
     for node, asset in nodes:
         best = None
@@ -259,9 +264,12 @@ def _wait(seconds, stop_event):
 
 
 def _click_match(match, click_callback, point=None, *, island_tap=None):
+    """True 已点击，False 发送失败，None 表示点位被拦截，需重新识别。"""
     page, _, areas, template = match
     if point is None:
         point = DEVICE.random_point(random.choice(areas))
+    if page == "map" and point[0] >= MINIMAP_LEFT and point[1] <= MINIMAP_BOTTOM:
+        return None
     if page == "map" and island_tap is not None:
         clicked = island_tap(*point)
     else:
@@ -405,11 +413,15 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
                     if target is not None:
                         retry_match, point = target
                         _wait(0, stop_event)
-                        if not click_match(retry_match, click_callback, point):
+                        sent = click_match(retry_match, click_callback, point)
+                        if sent is False:
                             return None
-                        retries += 1
-                        if progress_callback:
-                            progress_callback("retry", retry_match[3])
+                        if sent is None:
+                            target = None
+                        else:
+                            retries += 1
+                            if progress_callback:
+                                progress_callback("retry", retry_match[3])
                     if island_clicked:
                         retry_at = None
                         if target is not None:
@@ -471,6 +483,7 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
     timed_runs = 0
     total_elapsed = 0.0
     expected = ENTRY_PAGES
+    reselect_deadline = None
     timeout = PAGE_TIMEOUT
     previous = None
     previous_interval = automation.config.get("screenshot_speed", .5)
@@ -479,9 +492,6 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
     try:
         adb_tap = resources.enter_context(automation.adb_tap_shell())
         using_minitouch = automation.get_minitouch() is not None
-        adb_label = "常驻 ADB shell" if adb_tap is not None else "ADB 单次命令"
-        if touch_callback is not None:
-            touch_callback("Minitouch" if using_minitouch else adb_label)
 
         def tap_with_fallback(x, y):
             nonlocal using_minitouch
@@ -492,7 +502,7 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
                     return result
                 using_minitouch = False
                 if touch_callback is not None:
-                    touch_callback(f"Minitouch 不可用，使用 {adb_label}")
+                    touch_callback("Minitouch 不可用，改用 ADB")
             if adb_tap is not None:
                 return adb_tap(x, y)
             return DEVICE.click(x, y, retry_on_failure=False)
@@ -534,8 +544,21 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
             if page == "combat_reward":
                 click_delay += .20
             _wait(click_delay, stop_event)
-            if not click_match(match, click_callback):
+            sent = click_match(match, click_callback)
+            if sent is None:
+                # 不沿用上一页的补点目标，也不进入岛内等待。连续拦截仍受超时限制。
+                if reselect_deadline is None:
+                    reselect_deadline = time.monotonic() + PAGE_TIMEOUT
+                _wait(MAP_POLL_INTERVAL, stop_event)
+                timeout = reselect_deadline - time.monotonic()
+                if timeout <= 0:
+                    report_failure("等待安全选岛位置超时")
+                    return False
+                expected, previous = ROUTE_PAGES, None
+                continue
+            if not sent:
                 return False
+            reselect_deadline = None
             if progress_callback:
                 progress_callback("action", page, node)
             if page == "start":

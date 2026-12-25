@@ -91,8 +91,7 @@ class RokuDoTests(TestCase):
 
         mini_tap.assert_called_once()
         adb_tap.assert_called_once_with(*mini_tap.call_args.args)
-        self.assertEqual([call.args[0] for call in backend.call_args_list],
-                         ["Minitouch", "Minitouch 不可用，使用 常驻 ADB shell"])
+        backend.assert_called_once_with("Minitouch 不可用，改用 ADB")
 
     def test_starting_in_courtyard_reports_wrong_page_immediately(self):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
@@ -341,6 +340,69 @@ class RokuDoTests(TestCase):
         x, y = on_click.call_args_list[2].args[1]
         left, top, right, bottom = rokudo._find(popup, "use_blessing")
         self.assertTrue(left <= x < right and top <= y < bottom)
+
+    def test_minimap_and_overlapping_labels_are_excluded_before_priority_selection(self):
+        for x, y in ((1052, 123), (1120, 160), (1028, 203), (1052, 270)):
+            with self.subTest(x=x, y=y):
+                frame = island_map()
+                place_template(frame, rokudo.NODES["神秘"], x, y)
+                self.assertIsNone(rokudo._map_node(frame))
+                safe = place_template(frame, rokudo.NODES["鏖战"], 645, 408)
+                self.assertEqual(rokudo._map_node(frame), ("鏖战", safe, "normal_node"))
+
+    def test_minimap_guard_runs_before_both_touch_backends(self):
+        match = ("map", "鏖战", ((1052, 123, 1078, 184),), "normal_node")
+        callback, tap = Mock(), Mock()
+        with patch.object(rokudo.DEVICE, "click", return_value=True) as click:
+            for point in ((1063, 149), (1040, 270)):
+                for backend in (None, tap):
+                    self.assertIsNone(rokudo._click_match(match, callback, point, island_tap=backend))
+            click.assert_not_called()
+            tap.assert_not_called()
+            callback.assert_not_called()
+            for point in ((1039, 270), (1040, 271)):
+                self.assertTrue(rokudo._click_match(match, callback, point))
+            self.assertTrue(rokudo._click_match(("boss", None, (), "challenge"), callback, (1063, 149)))
+
+    def test_blocked_first_tap_reselects_without_entering_battle_wait(self):
+        frame = island_map()
+        place_template(frame, rokudo.NODES["鏖战"], 645, 408)
+        callback = Mock()
+        with (
+            patch.object(rokudo.automation, "connect_to_mumu", return_value=True),
+            patch.object(rokudo.automation, "get_minitouch", return_value=None),
+            patch.object(rokudo.DEVICE, "screenshot", side_effect=[frame, frame]),
+            patch.object(rokudo.DEVICE, "random_point", side_effect=[(1063, 149), (658, 440)]),
+            patch.object(rokudo.DEVICE, "click", return_value=False) as click,
+            patch.object(rokudo, "_wait"),
+        ):
+            self.assertFalse(rokudo.run(1, click_callback=callback))
+        click.assert_called_once_with(658, 440, retry_on_failure=False)
+        callback.assert_called_once_with("normal_node", (658, 440))
+
+    def test_blocked_retry_does_not_consume_the_retry_budget(self):
+        frame = island_map()
+        selected = ("map", "鏖战", ((645, 408, 671, 469),), "normal_node")
+        arrived = ("normal_challenge", None, (), "challenge")
+        blocked = ("鏖战", (1052, 123, 1078, 184), "normal_node")
+        safe = ("鏖战", selected[2][0], "normal_node")
+        now = 0
+
+        def wait(seconds, _stop):
+            nonlocal now
+            now += seconds
+
+        with (
+            patch.object(rokudo.time, "monotonic", side_effect=lambda: now),
+            patch.object(rokudo, "_wait", side_effect=wait),
+            patch.object(rokudo.DEVICE, "screenshot", return_value=frame),
+            patch.object(rokudo.DEVICE, "click", return_value=True) as click,
+            patch.object(rokudo, "_map_node", side_effect=[blocked, safe]),
+            patch.object(rokudo, "_recognize", side_effect=lambda *_: arrived if click.called else None),
+            patch.object(rokudo, "ISLAND_RETRY_LIMIT", 1),
+        ):
+            self.assertEqual(rokudo._wait_for_page(rokudo.NODE_PAGES["鏖战"], 5, None, previous=selected), arrived)
+        click.assert_called_once_with(658, 438, retry_on_failure=False)
 
     def test_scaled_high_priority_island_clicks_only_matched_text(self):
         frame = island_map()

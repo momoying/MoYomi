@@ -21,12 +21,8 @@ ACTIONS = {
     "bounty_accept": "接受勾协", "bounty_reject": "拒绝悬赏邀请", "summon_cancel": "取消唤息",
 }
 ISLANDS = {"神秘": "神秘之岛", "宁息": "宁息之岛", "混沌": "混沌之岛", "鏖战": "鏖战之岛"}
-BACK_TO_MAP = {"resume", "initial_buff", "mystery", "shop", "treasure", "hub", "combat_reward"}
-CHALLENGES = {"normal_challenge": "普通", "elite_challenge": "精英", "boss": "首领"}
 POLICIES = {"reject_all": "全部拒绝", "magatama_only": "仅接受勾协"}
 FIELD_WIDTH, FIELD_HEIGHT = 168, 34
-STAGES = {"mystery": "正在探索神秘之岛", "treasure": "正在处理混沌宝匣",
-          "hub": "正在探索淬炼之域", "shop": "正在探索宁息之岛"}
 
 
 def duration(seconds):
@@ -78,10 +74,12 @@ class RokudoPanel:
                                                    for s in ("上局用时", "平均用时", "预计剩余")]], self.values))]
         self.stats = ft.Column([ft.Row([ft.Text("通关进度", size=13, expand=True), self.count]),
                                 self.bar, *self.metrics], spacing=6, visible=False)
-        self.dot = ft.Container(width=7, height=7, border_radius=4, animate_opacity=900, bgcolor=COLORS["muted"])
-        self.status = ft.AnimatedSwitcher(content=ft.Text("等待启动", size=13, color=COLORS["muted"]),
-                                          duration=180, reverse_duration=120)
+        self.reason = ft.Text(size=13, color="#C4D1DB", expand=True, selectable=True)
         self.picture = ft.TextButton(content="查看截图", visible=False, on_click=self.open_picture)
+        self.issue = ft.Row([
+            ft.Icon(ft.Icons.INFO_OUTLINE_ROUNDED, size=16, color=COLORS["warning"]),
+            self.reason, self.picture,
+        ], spacing=8, visible=False)
 
         def setting_row(label, control):
             value = ft.Container(control, width=FIELD_WIDTH, height=FIELD_HEIGHT,
@@ -92,10 +90,7 @@ class RokudoPanel:
         self.options = ft.Column([setting_row("目标通关次数", self.max_runs),
                                   self.validation,
                                   setting_row("悬赏邀请策略", self.policy), self.stats,
-                                  ft.Divider(height=8, color=COLORS["border"]),
-                                  ft.Row([self.dot, ft.Container(self.status, expand=True,
-                                                                 alignment=ft.Alignment.CENTER_LEFT)], spacing=9),
-                                  self.picture], spacing=12, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+                                  self.issue], spacing=12, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         self.log = ft.ListView(expand=True, spacing=6, auto_scroll=True, padding=2)
         self.empty = ft.Column([ft.Icon(ft.Icons.TERMINAL_ROUNDED, color=COLORS["muted"]),
                                 ft.Text("等待任务启动", color=COLORS["muted"], size=13)],
@@ -143,16 +138,12 @@ class RokudoPanel:
         self.policy.bgcolor = COLORS["panel_alt"]
         if self.running and not self.stopping:
             self.bar.color = COLORS["active"]
-            self.set_status(self.status.content.value)
 
-    def set_status(self, text, color="active"):
-        if self.stopping:
-            return
-        if not self.running:
-            self.dot.opacity = 1
-        self.dot.bgcolor = COLORS[color]
-        if self.status.content.value != text or self.status.content.color != COLORS[color]:
-            self.status.content = ft.Text(text, size=13, color=COLORS[color], key=text)
+    def show_issue(self, reason=None, picture=None):
+        self.reason.value = reason or ""
+        self.picture.data = picture
+        self.picture.visible = bool(picture)
+        self.issue.visible = bool(reason)
 
     def write(self, text, color="text", *, divider=False):
         if len(self.log.controls) >= self.log_limit:
@@ -178,12 +169,12 @@ class RokudoPanel:
         self.target = int(self.max_runs.value)
         self.accept_jade = self.policy_key == "magatama_only"
         self.max_runs.read_only = self.policy.disabled = self.running = self.stats.visible = True
-        self.chevron.visible = self.picture.visible = self.stopping = False
+        self.chevron.visible = self.stopping = False
+        self.show_issue()
         self.completed = 0
         self.started = time.monotonic()
         self.animation_start = self.last = self.average = None
         self.bar.value = 0
-        self.dot.opacity = 1
         self.bar.color = COLORS["active"]
         self.elapsed_label.value = "已运行"
         self.values[0].value = "00:00"
@@ -193,14 +184,11 @@ class RokudoPanel:
         self.log.controls.clear()
         self.write(f"开始探索，目标通关 {self.target} 次")
         self.new_round()
-        self.stage = "正在识别当前页面…"
-        self.set_status(self.stage)
 
     def new_round(self):
         self.write(f"第 {self.completed + 1} 次探索", "active", divider=True)
 
     def stop(self):
-        self.set_status("正在停止…", "warning")
         self.stopping = True
 
     def tick(self):
@@ -218,7 +206,6 @@ class RokudoPanel:
             elapsed = int(now - self.started)
             if self.values[0].value != duration(elapsed):
                 self.values[0].value = duration(elapsed)
-                self.dot.opacity = .38 if elapsed % 2 else 1
                 changed = True
         return changed
 
@@ -229,7 +216,7 @@ class RokudoPanel:
             template, (x, y) = args
             self.write(f"模板 {TEMPLATE_LABELS.get(template, template)}，点击位置 ({x}, {y})", "muted")
         elif kind == "touch":
-            self.write(f"点岛触控使用 {args[0]}", "muted")
+            self.write(args[0], "warning")
         elif kind == "timing":
             self.last, self.average, _ = args
             self.values[1].value, self.values[2].value = duration(self.last), duration(self.average)
@@ -247,25 +234,13 @@ class RokudoPanel:
                     self.values[3].value = f"约 {minutes} 分钟"
                     self.metrics[3].visible = True
                 self.new_round()
-        elif kind == "bounty":
-            self.set_status("正在处理悬赏邀请" if args[0] else self.stage)
         elif kind == "retry":
             self.write(f"重试 · {TEMPLATE_LABELS.get(args[0], args[0])}", "warning")
-        elif kind in ("page", "action"):
+        elif kind == "action":
             page = args[0]
             text = ("前往" + ISLANDS.get(args[1], args[1])) if page == "map" else ACTIONS.get(page, page)
-            if kind == "page":
-                self.stage = STAGES.get(page, "正在" + text)
-                self.set_status(self.stage)
-            else:
-                color = {"bounty_accept": "active", "bounty_reject": "muted"}.get(page, "text")
-                self.write(text, color)
-                if page in BACK_TO_MAP:
-                    self.stage = "正在寻找下一座岛屿"
-                    self.set_status(self.stage)
-                elif page in CHALLENGES:
-                    self.stage = f"已发起{CHALLENGES[page]}挑战，等待战斗结果"
-                    self.set_status(self.stage)
+            color = {"bounty_accept": "active", "bounty_reject": "muted"}.get(page, "text")
+            self.write(text, color)
 
     def finish(self, success, stopped, reason, picture):
         self.tick()
@@ -273,14 +248,13 @@ class RokudoPanel:
         self.chevron.visible = True
         self.elapsed_label.value = "总用时"
         self.metrics[3].visible = False
-        self.picture.data = picture
-        self.picture.visible = bool(picture)
         if stopped:
             text, color = f"已停止，本次完成 {self.completed} 次通关", "muted"
         elif success:
             text, color = f"✓ 已完成 {self.completed} 次通关，已返回开启页", "done"
         else:
-            text, color = f"探索中断，{reason or '请检查游戏画面'}", "error"
+            reason = reason or "请检查游戏画面"
+            self.show_issue(reason.removesuffix("（已补点 0 次）"), picture)
+            text, color = f"探索中断，{reason}", "error"
         self.bar.color = COLORS[color]
-        self.set_status(text, color)
         self.write(text, color)

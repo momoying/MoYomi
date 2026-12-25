@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Optional
 
 import flet as ft
@@ -120,7 +120,7 @@ class AssistantDashboard(
             icon_color=COLORS["muted"],
             width=40,
             height=40,
-            tooltip="设置仅在本次应用运行期间有效的单次定时",
+            tooltip="预约日常或周常",
             on_click=self.open_schedule_dialog,
         )
         self.important_summary_text = ft.Text(
@@ -174,22 +174,27 @@ class AssistantDashboard(
             on_change=self._on_single_task_mode_changed,
         )
 
-        default_alarm = datetime.now().astimezone() + timedelta(minutes=1)
-        self.schedule_date_field = ft.TextField(
-            label="执行日期",
-            value=default_alarm.strftime("%Y-%m-%d"),
-            hint_text="2026-08-15",
-            dense=True,
-            width=190,
-            on_change=self._on_schedule_draft_changed,
-        )
-        self.schedule_time_field = ft.TextField(
-            label="执行时间（24 小时制）",
-            value=default_alarm.strftime("%H:%M"),
-            hint_text="05:30",
-            dense=True,
-            width=190,
-            on_change=self._on_schedule_draft_changed,
+        self.schedule_hour_field, self.schedule_minute_field = (
+            ft.TextField(
+                label=label,
+                hint_text="00",
+                keyboard_type=ft.KeyboardType.NUMBER,
+                input_filter=ft.NumbersOnlyInputFilter(),
+                max_length=2,
+                counter="",
+                text_align=ft.TextAlign.CENTER,
+                text_size=25,
+                text_style=ft.TextStyle(weight=ft.FontWeight.W_600),
+                content_padding=ft.Padding.symmetric(horizontal=8, vertical=10),
+                border_radius=10,
+                border_color=COLORS["border"],
+                focused_border_color=COLORS["active"],
+                filled=True,
+                fill_color=COLORS["panel"],
+                width=76,
+                on_change=self._on_schedule_draft_changed,
+            )
+            for label in ("小时", "分钟")
         )
         self.schedule_mode_selector = ft.SegmentedButton(
             segments=[
@@ -200,36 +205,86 @@ class AssistantDashboard(
             show_selected_icon=False,
             on_change=self._on_schedule_draft_changed,
         )
-        self.schedule_message = ft.Text(size=11, color=COLORS["muted"])
+        self.schedule_message = ft.Text(size=13, color=COLORS["text"], expand=True)
         self.cancel_schedule_button = ft.TextButton(
-            content="取消定时",
+            content="取消预约",
+            style=ft.ButtonStyle(color=COLORS["error"]),
             visible=False,
             on_click=self.cancel_schedule,
         )
         self.schedule_dialog = ft.AlertDialog(
             modal=True,
-            title=ft.Text("单次定时执行"),
+            bgcolor=COLORS["panel"],
+            shape=ft.RoundedRectangleBorder(radius=20),
+            title=ft.Row(
+                [
+                    ft.Container(
+                        content=ft.Icon(ft.Icons.SCHEDULE_ROUNDED, size=21, color=COLORS["active"]),
+                        alignment=ft.Alignment.CENTER,
+                        bgcolor=COLORS["active_bg"],
+                        border_radius=10,
+                        width=38,
+                        height=38,
+                    ),
+                    ft.Text("预约运行", size=19, weight=ft.FontWeight.W_600),
+                ],
+                spacing=11,
+            ),
             content=ft.Column(
                 [
+                    ft.Container(
+                        content=ft.Row(
+                            [
+                                ft.Row(
+                                    [
+                                        self.schedule_hour_field,
+                                        ft.Text(":", size=23, color=COLORS["muted"]),
+                                        self.schedule_minute_field,
+                                    ],
+                                    spacing=8,
+                                ),
+                                ft.TextButton(
+                                    content="下午 6 点",
+                                    height=44,
+                                    style=ft.ButtonStyle(color=COLORS["active"]),
+                                    on_click=self._fill_schedule_at_six,
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        ),
+                        bgcolor=COLORS["panel_alt"],
+                        border_radius=12,
+                        padding=ft.Padding.symmetric(horizontal=14, vertical=15),
+                    ),
                     ft.Row(
                         [
-                            self.schedule_date_field,
-                            self.schedule_time_field,
+                            ft.Text("任务类型", size=13, color=COLORS["muted"]),
+                            self.schedule_mode_selector,
                         ],
-                        spacing=12,
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     ),
-                    ft.Text("执行内容", size=11, color=COLORS["muted"]),
-                    self.schedule_mode_selector,
-                    self.schedule_message,
+                    ft.Container(
+                        content=ft.Row(
+                            [
+                                ft.Icon(ft.Icons.EVENT_AVAILABLE_OUTLINED, size=18, color=COLORS["active"]),
+                                self.schedule_message,
+                            ],
+                            spacing=9,
+                        ),
+                        border=ft.Border.all(1, COLORS["border"]),
+                        border_radius=10,
+                        padding=ft.Padding.symmetric(horizontal=12, vertical=9),
+                    ),
+                    ft.Text("到点运行一次，请保持 MoYomi 开着。", size=12, color=COLORS["muted"]),
                 ],
-                spacing=12,
+                spacing=13,
                 tight=True,
-                width=500,
+                width=340,
             ),
             actions=[
-                ft.TextButton(content="取消", on_click=self.close_schedule_dialog),
+                ft.TextButton(content="关闭", on_click=self.close_schedule_dialog),
                 self.cancel_schedule_button,
-                ft.Button(content="设置定时", on_click=self.save_schedule),
+                ft.FilledButton(content="保存预约", on_click=self.save_schedule),
             ],
         )
 

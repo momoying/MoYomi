@@ -315,6 +315,18 @@ def _recognize_enter_game(frame) -> tuple[Optional[float], list[str]]:
     return max(conf for _, conf in valid), texts
 
 
+def has_landing_user_center(frame) -> bool:
+    """活动背景可变，用底部入口和右侧标签共同确认登录落地页。"""
+    if _match(frame, "region_selection")[1] is not None:
+        return False
+    if _recognize_enter_game(frame)[0] is None:
+        return False
+    return any(
+        "".join(text.split()) == "用户中心" and confidence >= OCR_MIN_CONFIDENCE
+        for text, confidence in _ocr_texts_in_region(frame, ASSETS.LANDING_USER_CENTER_TEXT_REGION)
+    )
+
+
 def _match_region_name(recognized: list[tuple[str, float]]) -> Optional[tuple[str, float]]:
     scores: dict[str, float] = {}
     for text, confidence in recognized:

@@ -18,23 +18,23 @@ from ui_app.settings_store import *
 
 
 def parse_one_shot_run_at(
-    date_text: str,
-    time_text: str,
+    hour_text: str,
+    minute_text: str,
     now: datetime,
 ) -> datetime:
-    """解析分钟级单次闹钟；当前分钟仍允许立即触发。"""
+    """将小时和分钟转为今天或明天的最近运行时间。"""
     if now.tzinfo is None:
         now = now.astimezone()
+    current_minute = now.replace(second=0, microsecond=0)
     try:
-        parsed = datetime.strptime(
-            f"{date_text.strip()} {time_text.strip()}",
-            "%Y-%m-%d %H:%M",
+        scheduled_at = current_minute.replace(
+            hour=int(hour_text),
+            minute=int(minute_text),
         )
     except ValueError as exc:
-        raise ValueError("日期或时间格式不正确") from exc
-    scheduled_at = parsed.replace(tzinfo=now.tzinfo)
-    if scheduled_at < now.replace(second=0, microsecond=0):
-        raise ValueError("闹钟时间不能早于当前分钟")
+        raise ValueError("小时可填 0–23，分钟可填 0–59") from exc
+    if scheduled_at < current_minute:
+        scheduled_at += timedelta(days=1)
     return scheduled_at
 
 
@@ -712,21 +712,17 @@ class DailyPageMixin:
 
 
     def open_schedule_dialog(self, _event: Any = None) -> None:
+        now = datetime.now().astimezone()
         if self._scheduled_run_at is not None:
             draft = self._scheduled_run_at
             self.schedule_mode_selector.selected = [self._scheduled_run_mode]
         else:
-            draft = datetime.now().astimezone() + timedelta(minutes=1)
+            draft = now + timedelta(minutes=1)
             self.schedule_mode_selector.selected = [self.task_mode]
-        self.schedule_date_field.value = draft.strftime("%Y-%m-%d")
-        self.schedule_time_field.value = draft.strftime("%H:%M")
+        self.schedule_hour_field.value = draft.strftime("%H")
+        self.schedule_minute_field.value = draft.strftime("%M")
         self.cancel_schedule_button.visible = self._scheduled_run_at is not None
-        self.schedule_message.value = (
-            self._schedule_alarm_text()
-            if self._scheduled_run_at is not None
-            else "设置后仅在本次应用运行期间有效"
-        )
-        self.schedule_message.color = COLORS["muted"]
+        self._refresh_schedule_preview(now)
         self.page.show_dialog(self.schedule_dialog)
 
 
@@ -734,23 +730,51 @@ class DailyPageMixin:
         self.page.pop_dialog()
 
 
+    def _schedule_draft_at(self, now: datetime) -> datetime:
+        return parse_one_shot_run_at(
+            self.schedule_hour_field.value or "",
+            self.schedule_minute_field.value or "",
+            now,
+        )
+
+
+    def _refresh_schedule_preview(self, now: datetime) -> None:
+        if not self.schedule_hour_field.value or not self.schedule_minute_field.value:
+            self.schedule_message.value = "填好小时和分钟后显示运行时间"
+            self.schedule_message.color = COLORS["muted"]
+            return
+        try:
+            draft = self._schedule_draft_at(now)
+        except ValueError as exc:
+            self.schedule_message.value = str(exc)
+            self.schedule_message.color = COLORS["error"]
+            return
+        day = "今天" if draft.date() == now.date() else "明天"
+        saved = (
+            draft == self._scheduled_run_at
+            and self._scheduled_run_mode in self.schedule_mode_selector.selected
+        )
+        prefix = "已预约" if saved else "预计"
+        self.schedule_message.value = f"{prefix} {day} {draft:%H:%M} 运行"
+        self.schedule_message.color = COLORS["text"]
+
+
     def _on_schedule_draft_changed(self, _event: Any = None) -> None:
-        self.schedule_message.value = "闹钟尚未设置"
-        self.schedule_message.color = COLORS["warning"]
+        self._refresh_schedule_preview(datetime.now().astimezone())
         self._safe_update()
+
+
+    def _fill_schedule_at_six(self, _event: Any = None) -> None:
+        self.schedule_hour_field.value = "18"
+        self.schedule_minute_field.value = "00"
+        self._on_schedule_draft_changed()
 
 
     def save_schedule(self, _event: Any = None) -> None:
         try:
-            scheduled_at = parse_one_shot_run_at(
-                str(self.schedule_date_field.value or ""),
-                str(self.schedule_time_field.value or ""),
-                datetime.now().astimezone(),
-            )
+            scheduled_at = self._schedule_draft_at(datetime.now().astimezone())
         except ValueError as exc:
-            self.schedule_message.value = (
-                f"{exc}；请使用 YYYY-MM-DD 和 HH:MM 格式"
-            )
+            self.schedule_message.value = str(exc)
             self.schedule_message.color = COLORS["error"]
             self._safe_update()
             return
@@ -761,44 +785,45 @@ class DailyPageMixin:
         self._scheduled_run_at = scheduled_at
         self._refresh_schedule_summary()
         self.close_schedule_dialog()
-        self.append_log("INFO", f"单次闹钟已设置：{self._schedule_alarm_text()}")
+        self.append_log("INFO", self._schedule_summary_text())
         self._safe_update()
 
 
-    def _schedule_alarm_text(self) -> str:
-        if self._scheduled_run_at is None:
-            return "当前没有单次闹钟"
+    def _schedule_summary_text(self) -> str:
+        scheduled_at = self._scheduled_run_at
+        if scheduled_at is None:
+            return "还没有预约"
         mode = (
             "周常"
             if self._scheduled_run_mode == controller.WEEKLY_MODE
             else "日常"
         )
-        return f"{self._scheduled_run_at:%Y-%m-%d %H:%M} · {mode}"
+        return f"已预约 {scheduled_at.month} 月 {scheduled_at.day} 日 {scheduled_at:%H:%M} 运行{mode}任务"
 
 
     def _refresh_schedule_summary(self) -> None:
         if self._scheduled_run_at is not None:
             self.schedule_button.bgcolor = COLORS["active_bg"]
             self.schedule_button.icon_color = COLORS["active"]
-            self.schedule_button.tooltip = self._schedule_alarm_text()
+            self.schedule_button.tooltip = self._schedule_summary_text()
         else:
             self.schedule_button.bgcolor = None
             self.schedule_button.icon_color = COLORS["muted"]
-            self.schedule_button.tooltip = "设置仅在本次应用运行期间有效的单次闹钟"
+            self.schedule_button.tooltip = "预约日常或周常"
 
 
     def cancel_schedule(self, _event: Any = None) -> None:
-        had_alarm = self._scheduled_run_at is not None
+        had_schedule = self._scheduled_run_at is not None
         self._scheduled_run_at = None
         self._refresh_schedule_summary()
         self.close_schedule_dialog()
-        if had_alarm:
-            self.append_log("INFO", "单次闹钟已取消")
+        if had_schedule:
+            self.append_log("INFO", "已取消预约")
         self._safe_update()
 
 
     async def _schedule_pump(self) -> None:
-        """检查任务开放时间并触发一次内存闹钟。"""
+        """刷新任务开放状态，并在预约时间到达时尝试启动任务。"""
         await asyncio.sleep(1)
         while True:
             try:
@@ -818,12 +843,12 @@ class DailyPageMixin:
                     continue
 
                 schedule_mode = self._scheduled_run_mode
-                # 单次闹钟一到点便失效，无论后续能否真正启动任务。
+                # 预约到点后清除，避免任务忙碌时重复触发。
                 self._scheduled_run_at = None
                 self._refresh_schedule_summary()
 
                 if self.running or self.tool_running:
-                    self.append_log("WARN", "单次闹钟到点，但当前已有任务运行，本次已取消")
+                    self.append_log("WARN", "到点时有其他任务在运行，本次预约已取消")
                     self._safe_update()
                     await asyncio.sleep(5)
                     continue
@@ -838,13 +863,13 @@ class DailyPageMixin:
                 self.task_mode_selector.selected = [schedule_mode]
                 self.refresh_cards(update=False)
                 mode_label = "周常" if schedule_mode == controller.WEEKLY_MODE else "日常"
-                self.append_log("INFO", f"单次闹钟已触发：{mode_label}")
+                self.append_log("INFO", f"预约时间到了，正在启动{mode_label}任务")
                 self.start_run(single_task=False)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                self._report_ui_exception("定时执行", exc)
-                self.append_log("ERROR", f"定时执行异常：{exc}")
+                self._report_ui_exception("预约运行", exc)
+                self.append_log("ERROR", f"处理预约时出错（{exc}）")
             await asyncio.sleep(5)
 
 

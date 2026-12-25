@@ -310,25 +310,58 @@ class AccountCardResultTests(unittest.TestCase):
 
 
 class OneShotAlarmTests(unittest.TestCase):
-    def test_alarm_parses_exact_date_and_minute(self):
+    def test_alarm_parses_hour_and_minute_for_today(self):
         now = datetime(2026, 8, 15, 5, 20, 30, tzinfo=TZ)
 
-        candidate = parse_one_shot_run_at("2026-08-15", "05:30", now)
+        candidate = parse_one_shot_run_at("5", "30", now)
 
         self.assertEqual(candidate, datetime(2026, 8, 15, 5, 30, tzinfo=TZ))
 
     def test_current_minute_is_allowed_for_immediate_trigger(self):
         now = datetime(2026, 8, 12, 5, 30, 30, tzinfo=TZ)
 
-        candidate = parse_one_shot_run_at("2026-08-12", "05:30", now)
+        candidate = parse_one_shot_run_at("05", "30", now)
 
         self.assertEqual(candidate, datetime(2026, 8, 12, 5, 30, tzinfo=TZ))
 
-    def test_past_alarm_is_rejected(self):
-        now = datetime(2026, 8, 15, 5, 31, tzinfo=TZ)
+    def test_past_time_rolls_to_tomorrow_even_at_year_end(self):
+        now = datetime(2026, 12, 31, 18, 1, tzinfo=TZ)
 
-        with self.assertRaisesRegex(ValueError, "不能早于当前分钟"):
-            parse_one_shot_run_at("2026-08-15", "05:30", now)
+        self.assertEqual(
+            parse_one_shot_run_at("18", "00", now),
+            datetime(2027, 1, 1, 18, 0, tzinfo=TZ),
+        )
+
+    def test_invalid_hour_or_minute_is_rejected(self):
+        now = datetime(2026, 8, 15, 5, 31, tzinfo=TZ)
+        for hour, minute in (("24", "0"), ("18", "60"), ("", "05"), ("18", "")):
+            with self.subTest(hour=hour, minute=minute), self.assertRaisesRegex(ValueError, "小时可填"):
+                parse_one_shot_run_at(hour, minute, now)
+
+    def test_six_pm_shortcut_previews_next_day_without_saving(self):
+        dashboard = AssistantDashboard.__new__(AssistantDashboard)
+        dashboard.schedule_hour_field = SimpleNamespace(value="")
+        dashboard.schedule_minute_field = SimpleNamespace(value="")
+        dashboard.schedule_mode_selector = SimpleNamespace(selected=[controller.DAILY_MODE])
+        dashboard.schedule_message = SimpleNamespace(value="", color=None)
+        dashboard._safe_update = lambda: None
+        saved_at = datetime(2026, 9, 1, 8, 0, tzinfo=TZ)
+        dashboard._scheduled_run_at = saved_at
+
+        for hour, minute, expected_day in (
+            (17, 59, "今天"),
+            (18, 0, "今天"),
+            (18, 1, "明天"),
+        ):
+            with self.subTest(hour=hour, minute=minute), patch("ui_app.pages.daily.datetime") as clock:
+                clock.now.return_value.astimezone.return_value = datetime(
+                    2026, 8, 31, hour, minute, 30, tzinfo=TZ,
+                )
+                dashboard._fill_schedule_at_six()
+                self.assertEqual(dashboard.schedule_hour_field.value, "18")
+                self.assertEqual(dashboard.schedule_minute_field.value, "00")
+                self.assertEqual(dashboard.schedule_message.value, f"预计 {expected_day} 18:00 运行")
+                self.assertEqual(dashboard._scheduled_run_at, saved_at)
 
     def test_alarm_is_not_part_of_persistent_settings(self):
         self.assertFalse(
@@ -430,7 +463,7 @@ class OneShotAlarmRuntimeTests(unittest.IsolatedAsyncioTestCase):
             await dashboard._schedule_pump()
 
         self.assertIsNone(dashboard._scheduled_run_at)
-        self.assertTrue(any("本次已取消" in message for _, message in logs))
+        self.assertTrue(any("本次预约已取消" in message for _, message in logs))
 
 
 if __name__ == "__main__":

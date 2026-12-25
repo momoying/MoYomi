@@ -61,10 +61,11 @@ class RokudoPanelTests(IsolatedAsyncioTestCase):
         self.assertTrue(any("途中接管" in row.controls[1].value for row in panel.log.controls))
         ui.stop_selected_tool()
         panel.event("page", "results", None)
-        self.assertEqual(panel.status.content.value, "正在停止…")
+        self.assertFalse(panel.issue.visible)
         ui._apply_tool_finished(True, True, "rokudo")
         self.assertFalse(panel.max_runs.read_only)
-        self.assertIn("已停止", panel.status.content.value)
+        self.assertFalse(panel.issue.visible)
+        self.assertIn("已停止", panel.log.controls[-1].controls[-1].value)
         for name in ("story_skip", "rokudo"):
             ui._on_tool_selected(SimpleNamespace(control=SimpleNamespace(data=name)))
             self.assertEqual(panel.logs.visible, name == "rokudo")
@@ -74,21 +75,26 @@ class RokudoPanelTests(IsolatedAsyncioTestCase):
                 self.assertIsNone(button.height)
         self.assertEqual(panel.count.value, "1 / 2")
 
-    async def test_bounty_returns_to_stage_and_failure_has_picture(self):
+    async def test_only_failure_shows_reason_and_picture(self):
         p = self.panel
         p.begin()
         p.event("action", "elite_challenge", None)
         p.event("bounty", True)
-        self.assertIn("悬赏", p.status.content.value)
+        self.assertFalse(p.issue.visible)
         p.event("action", "bounty_accept")
         p.event("bounty", False)
-        self.assertIn("精英", p.status.content.value)
-        p.finish(False, False, "等待超时", "failure.png")
+        self.assertFalse(p.issue.visible)
+        self.assertEqual(p.log.controls[-1].controls[-1].value, "接受勾协")
+        p.finish(False, False, "等待超时（已补点 0 次）", "failure.png")
+        self.assertIn("已补点 0 次", p.log.controls[-1].controls[-1].value)
+        self.assertTrue(p.issue.visible)
+        self.assertEqual(p.reason.value, "等待超时")
         self.assertTrue(p.picture.visible)
         with patch("os.startfile", create=True) as opened:
             await p.open_picture(None)
             opened.assert_called_once_with("failure.png")
         p.begin()
+        self.assertFalse(p.issue.visible)
         self.assertFalse(p.picture.visible)
         self.assertEqual(p.count.value, "0 / 2")
 
@@ -108,6 +114,7 @@ class RokudoPanelTests(IsolatedAsyncioTestCase):
             clock.return_value += 10
             p.tick()
             self.assertEqual(p.values[0].value, "02:40")
+            self.assertFalse(p.issue.visible)
             self.assertEqual(p.bar.color, COLORS["done"])
             self.assertFalse(p.metrics[3].visible)
 

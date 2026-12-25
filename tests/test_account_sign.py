@@ -7,6 +7,7 @@ from unittest.mock import call, patch
 import cv2
 import numpy as np
 
+from module import startup
 from module.task_execution import run_task_call
 from tasks.Account import sign
 
@@ -132,6 +133,52 @@ class AccountSignTests(unittest.TestCase):
                 confidence, raw_texts = sign._recognize_enter_game(object())
                 self.assertEqual(confidence, expected)
                 self.assertEqual(raw_texts, [text for text, _ in texts])
+
+    def test_startup_opens_landing_user_center_then_switches_account(self):
+        switch_button = (938, 180, 1071, 237)
+
+        def match(frame, name):
+            matches = {
+                ("landing", "daily_back"): (0.90, (24, 24, 75, 70)),
+                ("center", "switch_account"): (0.99, switch_button),
+                ("center", "login"): (0.90, (407, 418, 885, 474)),
+                ("login", "login"): (0.99, (407, 418, 885, 474)),
+            }
+            return matches.get((frame, name), (None, None))
+
+        with (
+            patch.object(startup.utils, "connect_to_mumu"),
+            patch.object(startup.DEVICE, "screenshot", side_effect=["landing", "center", "login"]),
+            patch.object(startup, "_match", side_effect=match),
+            patch.object(startup, "_click_rect") as click,
+            patch.object(startup, "_click_and_confirm", return_value=True) as confirm,
+            patch.object(startup.time, "sleep"),
+            patch.object(startup, "print"),
+            patch.object(sign, "_match", return_value=(None, None)),
+            patch.object(sign, "_ocr_texts_in_region", side_effect=[
+                [("进入游戏", 0.99)], [("用户中心", 0.99)],
+            ]) as ocr,
+        ):
+            result = startup.recover_to_login(lambda: self.fail("不应从庭院退出"))
+
+        self.assertTrue(result.success)
+        click.assert_called_once_with(startup.ASSETS.C_LANDING_USER_CENTER.area, "登录落地页用户中心")
+        confirm.assert_called_once_with("switch_account", "切换账号", switch_button)
+        self.assertEqual(ocr.call_count, 2)
+
+    def test_landing_user_center_requires_sidebar_text_and_checks_region_popup_first(self):
+        frame = object()
+        for selection_open, sidebar in ((True, "用户中心"), (False, "账号")):
+            with (
+                self.subTest(selection_open=selection_open),
+                patch.object(sign, "_match", return_value=(.99, (480, 35, 785, 100))
+                             if selection_open else (None, None)),
+                patch.object(sign, "_ocr_texts_in_region", side_effect=[
+                    [("进入游戏", 0.99)], [(sidebar, 0.99)],
+                ]) as ocr,
+            ):
+                self.assertFalse(sign.has_landing_user_center(frame))
+                self.assertEqual(ocr.call_count, 0 if selection_open else 2)
 
     def test_region_ocr_matches_complete_configured_names_without_character_aliases(self):
         with patch.dict(sign.REGION_NAMES, {"same": "狐之宴", "cross": "砂狐乐园"}):
