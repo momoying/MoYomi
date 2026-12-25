@@ -160,16 +160,17 @@ def _blocked(reason: str, frame=None, stage: str = "blocked") -> RecoveryResult:
 
 def _wait_for_known_frame(
     recovery_deadline: float,
+    grace: float = UNKNOWN_STATE_GRACE_SECONDS,
 ) -> Tuple[Optional[object], Optional[object]]:
-    """加载画面最多容错 5 秒；确认已知页面后交回主循环处理。"""
+    """加载时只识别，不点击。冷启动允许更长的等待。"""
     grace_deadline = min(
         recovery_deadline,
-        time.monotonic() + UNKNOWN_STATE_GRACE_SECONDS,
+        time.monotonic() + grace,
     )
     last_frame = None
     print(
         f"当前界面暂时无法识别，等待最多 "
-        f"{UNKNOWN_STATE_GRACE_SECONDS:g} 秒让界面完成加载"
+        f"{grace:g} 秒让界面完成加载"
     )
     while time.monotonic() < grace_deadline:
         time.sleep(SCREENSHOT_INTERVAL)
@@ -194,6 +195,7 @@ def recover_to_login(
     exit_to_login: Callable[[], bool],
     collect_battle_rewards: Optional[Callable[[object], bool]] = None,
     collect_coop_battle_rewards: Optional[Callable[[object], bool]] = None,
+    *, cold_start: bool = False,
 ) -> RecoveryResult:
     """识别当前页面并安全退回登录页；战斗或未知页面立即阻塞。"""
     LOGGER.set_stage("启动界面恢复")
@@ -203,6 +205,10 @@ def recover_to_login(
     last_frame = None
     pending_frame = None
     print("开始启动界面检测，目标为账号登录页")
+    if cold_start:
+        pending_frame, last_frame = _wait_for_known_frame(deadline, RECOVERY_TIMEOUT_SECONDS)
+        if pending_frame is None:
+            return _blocked("重开游戏后等待登录界面超时", last_frame, "cold_start_timeout")
 
     while time.monotonic() < deadline and steps < MAX_RECOVERY_STEPS:
         frame = pending_frame

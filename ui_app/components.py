@@ -15,6 +15,14 @@ from ui_app.constants import *
 MERCHANT_REGION_SUFFIX = {controller.SAME_REGION: "同", controller.CROSS_REGION: "跨"}
 
 
+def build_log_view(*, spacing: int = 5) -> ft.ListView:
+    """切回页面时直接显示最新日志，保留上翻查看历史的能力。"""
+    return ft.ListView(
+        expand=True, spacing=spacing, padding=2,
+        auto_scroll=True, auto_scroll_animation=0,
+    )
+
+
 class LineWriter(io.TextIOBase):
     """Convert controller/task print output into UI log lines."""
 

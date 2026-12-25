@@ -11,7 +11,10 @@ env/
 .flet/
 
 # Local coding and maintenance notes
-DEVELOPMENT_GUIDE.md
+/DEVELOPMENT_GUIDE.md
+/AGENTS.md
+/docs/
+
 # Reverse-engineering evidence, historical notes, benchmarks and local test environments
 /analysis/
 

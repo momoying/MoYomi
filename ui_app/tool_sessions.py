@@ -5,8 +5,26 @@ from concurrent.futures import ThreadPoolExecutor
 from module import automation
 from module.base.device import TaskDevice
 from module.diagnostics import ErrorScreenshotManager
+from module.game_restart import GameExited
 from module.logging import TaskLogger
-from module.task_execution import ExecutionReport, run_task_call
+from module.task_execution import ExecutionReport, TaskCancelled, run_task_call
+
+
+def restart_failed_tool(backend, report, stop_event):
+    """仅对明确的卡死或退桌面重开，保留原失败状态，绝不重放工具操作。"""
+    if report.cancelled or stop_event.is_set():
+        return None
+    if not isinstance(report.exception, GameExited) and (
+        report.exception is not None or not report.game_stalled or report.frame is None
+    ):
+        return None
+    try:
+        backend.restart_game(stop_event)
+    except TaskCancelled:
+        return None
+    except OSError as exc:
+        return f"未能重开游戏，{exc}"
+    return "游戏已重开，工具已暂停，请手动重新启动工具"
 
 
 def capture_tool_screenshots(settings, target, stop_event, *, continuous):
@@ -88,6 +106,11 @@ def run_super_oni_targets(settings, targets, stop_event, load_tool, emit):
                         ).save(f"super_oni_mumu_{index}", report.stage or "failed", frame=frame)
                     except Exception as exc:
                         emit("tool_log", ("ERROR", f"{name}：保存报错截图失败：{exc}"))
+                if backend is not None:
+                    message = restart_failed_tool(backend, report, stop_event)
+                    if message:
+                        reason = f"{reason}。{message}"
+                        emit("tool_log", ("WARN", f"{name}：{message}"))
             if backend is not None:
                 try:
                     backend.reset_screenshot_backend()

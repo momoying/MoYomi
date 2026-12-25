@@ -13,12 +13,11 @@ from controller.runtime import _emit_event, print
 from controller.scheduler import build_weekly_work_queue
 from controller.state_store import *
 from controller.task_services import (
-    _invoke_account_action,
     _services_from_runtime_settings,
 )
 from controller.types import ControllerServices, EventCallback
 from module.diagnostics import capture_error_screenshot
-from module.task_execution import run_task_call
+from controller.game_recovery import login_item, prepare_login
 
 
 def run_weekly(
@@ -74,44 +73,10 @@ def run_weekly(
         _emit_event(event_callback, "error", phase="load_modules", message=str(exc))
         return False
 
-    if services.startup_recovery is not None:
-        recovery_screenshot = None
-        try:
-            recovery_result, report = run_task_call(services.startup_recovery, stop_event=stop_event, finish_current=True)
-            if report.cancelled:
-                _emit_event(event_callback, "controller_stopped")
-                return False
-            if report.exception:
-                raise report.exception
-            recovery_success = bool(getattr(recovery_result, "success", recovery_result))
-            recovery_screenshot = getattr(recovery_result, "screenshot", None)
-            recovery_message = str(
-                getattr(recovery_result, "reason", "启动界面恢复失败")
-            )
-        except Exception as exc:
-            recovery_success = False
-            recovery_message = f"启动界面恢复发生异常：{exc}"
-        if not recovery_success:
-            first_item = work_queue[0]
-            if not recovery_screenshot:
-                frame = getattr(recovery_result, "frame", None) if report.exception is None else report.frame
-                if frame is None:
-                    frame = report.frame
-                capture_error_screenshot("startup_recovery", report.stage or "failed",
-                                         **({"frame": frame} if frame is not None else {}))
-            _emit_event(
-                event_callback,
-                "error",
-                account=first_item.account_name,
-                system=first_item.system,
-                region=first_item.region,
-                phase="startup_recovery",
-                message=recovery_message,
-            )
-            return False
+    if not prepare_login(services, work_queue[0], stop_event, event_callback, capture_error_screenshot):
+        return False
 
     previous_account: Optional[str] = None
-    first_login = True
     pending = deque(work_queue)
     while pending:
         if stop_event is not None and stop_event.is_set():
@@ -138,73 +103,15 @@ def run_weekly(
             region=None if prefer_current else region,
             phase="select_account",
         )
-        if first_login:
-            account_outcome = _invoke_account_action(services.select_account, account_name, False, stop_event=stop_event)
-        elif previous_account != account_name:
-            account_outcome = _invoke_account_action(services.select_account, account_name, True, stop_event=stop_event)
-        else:
-            account_outcome = _invoke_account_action(services.exit_to_login, stop_event=stop_event)
-        selected = (account_outcome.result or account_name) if account_outcome.completed else None
-        if selected is None:
-            if account_outcome.failure_kind == "cancelled":
-                _emit_event(event_callback, "controller_stopped")
-                return False
-            message = f"无法选中账号 {account_name}；{account_outcome.stage or '账号切换'}：{account_outcome.reason or '执行失败'}"
-            if not (stop_event is not None and stop_event.is_set()):
-                capture_error_screenshot("account_switch", account_outcome.stage or "select_failed",
-                                         **({"frame": account_outcome.frame} if account_outcome.frame is not None else {}))
-            _emit_event(
-                event_callback,
-                "error",
-                account=account_name,
-                system=system,
-                region=None if prefer_current else region,
-                phase="select_account",
-                message=message,
-            )
-            return False
-
-        if stop_event is not None and stop_event.is_set():
-            _emit_event(event_callback, "controller_stopped")
-            return False
-        _emit_event(
-            event_callback,
-            "account_phase",
-            account=account_name,
-            system=system,
-            region=None if prefer_current else region,
-            phase="sign_in",
+        actual_region = login_item(
+            services, item, previous_account, stop_event, event_callback, capture_error_screenshot,
+            alternate=next_item.region if prefer_current else None,
         )
-        if prefer_current:
-            login_outcome = _invoke_account_action(
-                services.sign_in_preferred, system, region, next_item.region, stop_event=stop_event,
-            )
-            login_valid = login_outcome.completed and login_outcome.result in (region, next_item.region)
-            if login_valid and login_outcome.result == next_item.region:
-                item, pending[0] = next_item, item
-                region = item.region
-        else:
-            login_outcome = _invoke_account_action(services.sign_in, system, region, stop_event=stop_event)
-            login_valid = login_outcome.completed
-        if not login_valid:
-            if login_outcome.failure_kind == "cancelled":
-                _emit_event(event_callback, "controller_stopped")
-                return False
-            region_label = "同区或跨区" if prefer_current else REGION_LABELS[region]
-            message = f"{account_name} / {system} / {region_label} 登录失败；{login_outcome.stage or '登录'}：{login_outcome.reason or '执行失败'}"
-            if not (stop_event is not None and stop_event.is_set()):
-                capture_error_screenshot("account_sign", login_outcome.stage or "login_failed",
-                                         **({"frame": login_outcome.frame} if login_outcome.frame is not None else {}))
-            _emit_event(
-                event_callback,
-                "error",
-                account=account_name,
-                system=system,
-                region=None if prefer_current else region,
-                phase="sign_in",
-                message=message,
-            )
+        if actual_region is None:
             return False
+        if actual_region != region:
+            item, pending[0] = next_item, item
+            region = item.region
 
         # 日常与周常复用同一套失败留图、恢复及重试策略。
         from controller.daily_runner import _execute_task
@@ -242,7 +149,6 @@ def run_weekly(
             _emit_event(event_callback, "controller_stopped")
             return False
         previous_account = account_name
-        first_login = False
 
     print("\n全部账号与系统的到期周常任务已处理完成")
     _emit_event(event_callback, "controller_completed", empty=False)

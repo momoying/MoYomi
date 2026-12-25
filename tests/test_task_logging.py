@@ -72,8 +72,11 @@ class TaskLoggingTests(unittest.TestCase):
         self.assertTrue(lines[1].endswith("[协战奖励/结算] 战斗胜利"))
 
     def test_debug_keeps_vision_and_confirmation_details(self):
-        with patch.dict("os.environ", {"MOYOMI_LOG_LEVEL": "DEBUG"}):
+        # Windows 上整体恢复 os.environ 会丢失 Git 子进程依赖的空值变量。
+        with patch("module.logging.os") as log_os:
+            log_os.getenv.return_value = "DEBUG"
             logger = TaskLogger("协战奖励")
+            log_os.getenv.assert_called_once_with("MOYOMI_LOG_LEVEL", "INFO")
         output = io.StringIO()
         rect = (10, 20, 30, 40)
         with redirect_stdout(output):

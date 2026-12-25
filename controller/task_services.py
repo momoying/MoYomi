@@ -12,6 +12,7 @@ from controller.constants import *
 from controller.state_store import heart_team_role
 from controller.types import ControllerServices, TaskResult
 from module.diagnostics import capture_error_screenshot, configure_error_screenshots
+from module.game_restart import GameExited
 from module.task_execution import ScreenshotUnavailable, run_task_call
 
 
@@ -72,6 +73,10 @@ def build_services(
             configure_paths = getattr(module_utils, "configure_runtime_paths", None)
             if callable(configure_paths):
                 configure_paths(adb_path, mumu_path)
+    if not adb_port and hasattr(recovery_module, "utils"):
+        # 命令行入口只提供 cfg.txt，同样要先校验端口和多开编号。
+        adb_port = recovery_module.utils.adb_port
+        mumu_index = mumu_index or recovery_module.utils.config.get("mumu_index")
     if adb_port:
         for module_utils in utility_modules:
             configure_target = getattr(module_utils, "configure_mumu_target", None)
@@ -145,7 +150,13 @@ def build_services(
             fallback=recover_generic,
         )
 
+    def restart_to_login(stop_event, *, only_if_exited=False):
+        recovery_module.utils.restart_game(stop_event, only_if_exited=only_if_exited)
+        return recovery_module.recover_to_login(switch_module.exit_to_login, cold_start=True)
+
     return ControllerServices(
+        restart_to_login=restart_to_login,
+        game_exit_reason=lambda: recovery_module.utils.game_exit_reason(),
         select_account=lambda account, exit_current: switch_module.select_account(
             account,
             exit_current=exit_current,
@@ -186,6 +197,16 @@ def build_services(
     )
 
 
+def _failure_kind(report):
+    if report.cancelled:
+        return "cancelled"
+    if isinstance(report.exception, GameExited):
+        return "crash"
+    if isinstance(report.exception, ScreenshotUnavailable):
+        return "device"
+    return "exception" if report.exception else None
+
+
 def _invoke_task_runner(
     task_name: str,
     runner: Callable[..., Any],
@@ -223,16 +244,9 @@ def _invoke_task_runner(
         kwargs = dict(cross_region_only=True)
 
     raw_result, report = run_task_call(runner, stop_event=stop_event, finish_current=True, **kwargs)
-    failure_kind = None
-    if report.cancelled:
-        failure_kind = "cancelled"
-    elif isinstance(report.exception, ScreenshotUnavailable):
-        failure_kind = "device"
-    elif report.exception is not None:
-        failure_kind = "exception"
     details = TaskResult(
         completed=False, stage=report.stage, reason=report.reason, frame=report.frame,
-        failure_kind=failure_kind,
+        failure_kind=_failure_kind(report),
     )
     if report.exception is not None or (report.cancelled and not raw_result):
         return details
@@ -283,13 +297,14 @@ def _invoke_account_action(runner: Callable[..., Any], *args, stop_event=None) -
         completed=bool(value) and not report.cancelled and report.exception is None,
         result=value if isinstance(value, str) else None,
         stage=report.stage, reason=report.reason, frame=report.frame,
-        failure_kind="cancelled" if report.cancelled else "exception" if report.exception else None,
+        failure_kind=_failure_kind(report),
     )
 
 
 def _run_task_recovery(
     recovery: Callable[[Any], Any],
     stop_event: Any,
+    *, on_failure: Optional[Callable[[], bool]] = None,
 ) -> tuple[bool, str]:
     """调用任务恢复器，并兼容布尔值与带 success/reason 的结果。"""
     result, report = run_task_call(lambda: recovery(stop_event), stop_event=stop_event)
@@ -314,12 +329,19 @@ def _run_task_recovery(
                 "task_recovery", getattr(result, "failure_code", None) or report.stage or "failed",
                 **({"frame": frame} if frame is not None else {}),
             )
-        return success, reason
-    capture_error_screenshot(
-        "task_recovery", report.stage or "exception",
-        **({"frame": report.frame} if report.frame is not None else {}),
-    )
-    return False, f"超时恢复发生异常：{report.reason}"
+        if success or getattr(result, "failure_code", None) in {"settlement_unrecorded", "screenshot_failed"}:
+            return success, reason
+    else:
+        capture_error_screenshot(
+            "task_recovery", report.stage or "exception",
+            **({"frame": report.frame} if report.frame is not None else {}),
+        )
+        reason = f"超时恢复发生异常：{report.reason}"
+        if not isinstance(report.exception, GameExited):
+            return False, reason
+    if on_failure is not None and on_failure():
+        return True, "已重开游戏并重新登录"
+    return False, reason
 
 
 def _services_from_runtime_settings(

@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from module import minitouch
+from module.game_restart import GameSession
 from module.mumu import discover_running_mumu_instances, resolve_mumu_manager_path
 from module.task_execution import ScreenshotUnavailable, check_stopped, in_task_call, record_frame
 
@@ -137,6 +138,7 @@ adb_path = config["adb_path"]
 adb_port = config["adb_port"]
 screenshot_speed = config["screenshot_speed"]
 _adb_connected_key = None
+_game_session = None
 
 
 def _invalidate_adb_connection():
@@ -464,7 +466,8 @@ def configure_runtime_paths(
 
 def configure_mumu_target(address: str, instance_index="auto") -> bool:
     """同时切换 ADB 输入目标与 MuMu IPC 截图实例。"""
-    global adb_port
+    global adb_port, _game_session
+    _game_session = None
 
     target_address = str(address).strip()
     if not target_address:
@@ -476,6 +479,17 @@ def configure_mumu_target(address: str, instance_index="auto") -> bool:
 
     _invalidate_adb_connection()
     reset_screenshot_backend()
+    target_index = _validate_target(target_address, target_index)
+    adb_port = target_address
+    config["adb_port"] = target_address
+    config["mumu_index"] = target_index
+    if not connect_to_mumu(force=True, command_timeout=2, connect_timeout=5, attempts=2):
+        return False
+    _game_session = GameSession(adb_path, adb_port, target_index)
+    return True
+
+
+def _validate_target(target_address, target_index, *, require_manager=False):
     manager = resolve_mumu_manager_path(config["mumu_path"])
     if manager.is_file():
         instances = discover_running_mumu_instances(manager)
@@ -486,11 +500,40 @@ def configure_mumu_target(address: str, instance_index="auto") -> bool:
         if target is None or (explicit_index and target["index"] != target_index):
             raise OSError(f"MuMu 实例 {target_index} 与地址 {target_address} 的绑定已失效，请重新选择运行实例")
         target_index = target["index"]
+    elif require_manager:
+        raise OSError("找不到 MuMu 管理程序，无法复核实例绑定")
+    return target_index
 
-    adb_port = target_address
-    config["adb_port"] = target_address
-    config["mumu_index"] = target_index
-    return connect_to_mumu(force=True, command_timeout=2, connect_timeout=5, attempts=2)
+
+def _bound_game_session():
+    session = _game_session
+    target = (str(adb_path), str(adb_port), str(config.get("mumu_index")))
+    if session is None or session.target != target or _adb_connected_key != target[:2]:
+        return None
+    return session
+
+
+def game_exit_reason():
+    """仅在任务失败时立即检查一次，不受持续任务的轮询间隔限制。"""
+    session = _bound_game_session()
+    return session.exit_reason() if session is not None else None
+
+
+def probe_game():
+    """持续运行且无超时的工具可主动检查游戏是否退出。"""
+    session = _bound_game_session()
+    if session is not None:
+        session.probe()
+
+
+def restart_game(stop_event=None, *, only_if_exited=False):
+    """复核绑定后只重开本次任务所在实例的游戏，不重新绑定或切换设备。"""
+    session = _bound_game_session()
+    if session is None:
+        raise OSError("实例绑定或 ADB 连接已失效，已取消重开")
+    _validate_target(session.target[1], session.target[2], require_manager=True)
+    session.restart(stop_event, only_if_exited=only_if_exited)
+    reset_screenshot_backend()
 
 
 def _get_mumu_capture():

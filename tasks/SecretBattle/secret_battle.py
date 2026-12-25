@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from module import automation as utils
 from module.base.device import TaskDevice
 from module.logging import TaskLogger
+from module.task_execution import report_game_stall
 
 
 LOGGER = TaskLogger("一键秘闻")
@@ -122,6 +123,7 @@ def run(
 
     while stop_event is None or not stop_event.is_set():
         if state == "battle" and time.monotonic() - battle_started_at >= BATTLE_TIMEOUT_SECONDS:
+            report_game_stall()
             print("[ERROR] 战斗超过 300 秒仍未识别到成功或失败界面，任务终止")
             return False
         frame = DEVICE.screenshot()
@@ -158,6 +160,7 @@ def run(
             if challenge_rect is None:
                 unknown_frames += 1
                 if unknown_frames >= UNKNOWN_PAGE_LIMIT:
+                    report_game_stall()
                     print("[ERROR] 长时间未识别到挑战按钮或黑蛋已获得标志，任务终止")
                     return False
                 continue
@@ -201,6 +204,7 @@ def run(
         )
         if prepare_rect is not None:
             if prepare_clicks >= 3:
+                report_game_stall()
                 print("[ERROR] 准备按钮点击 3 次后仍可见，任务终止")
                 return False
             x, y = _random_inner_point(prepare_rect)

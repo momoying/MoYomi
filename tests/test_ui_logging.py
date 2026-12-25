@@ -8,6 +8,7 @@ from unittest.mock import Mock
 from types import SimpleNamespace
 
 import ui
+from ui_app.components import build_log_view
 from ui_app.rokudo_panel import RokudoPanel
 
 
@@ -153,6 +154,20 @@ class UiWorkerFinishedTests(unittest.TestCase):
 
 
 class UiLogRenderingTests(unittest.TestCase):
+    def test_log_views_follow_latest_without_scroll_animation(self):
+        dashboard = SimpleNamespace(
+            settings={"log_max_lines": 3}, log_view=build_log_view(),
+            tool_log_view=build_log_view(), tool_log_sequence=0,
+        )
+        for i in range(5):
+            ui.AssistantDashboard._append_log_now(dashboard, "INFO", f"日志 {i}")
+            ui.AssistantDashboard._append_tool_log_now(dashboard, "INFO", f"日志 {i}")
+        for view in (dashboard.log_view, dashboard.tool_log_view):
+            self.assertEqual([line.value[-1] for line in view.controls], ["2", "3", "4"])
+        for view in (dashboard.log_view, dashboard.tool_log_view, RokudoPanel({}, Mock()).log):
+            self.assertTrue(view.auto_scroll)
+            self.assertEqual(view.auto_scroll_animation, 0)
+
     def test_daily_log_removes_duplicated_headers_and_preserves_diagnostics(self):
         dashboard = SimpleNamespace(settings={}, log_view=SimpleNamespace(controls=[]))
         for message in ("10:05:30 [INFO] [中控] 待执行队列：", "10:05:32 [INFO] [中控] ",

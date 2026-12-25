@@ -24,6 +24,8 @@ class ControllerServices:
         default_factory=dict
     )
     sign_in_preferred: Optional[Callable[[str, str, str], Optional[str]]] = None
+    restart_to_login: Optional[Callable[..., Any]] = None
+    game_exit_reason: Optional[Callable[[], Optional[str]]] = None
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class TaskResult:
     reason: Optional[str] = None
     frame: Any = field(default=None, repr=False, compare=False)
     failure_kind: Optional[str] = None
+    restart_attempted: bool = False
 
 
 @dataclass(frozen=True)

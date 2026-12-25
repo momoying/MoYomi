@@ -10,7 +10,7 @@ import cv2
 from module import automation
 from module.assets import StartupAssets
 from module.base.device import TaskDevice
-from module.task_execution import TaskCancelled, check_stopped, report_failure, set_stage
+from module.task_execution import TaskCancelled, check_stopped, report_failure, set_stage, report_game_stall
 
 from tasks.RokuDo.assets import IMAGES, ISLANDS, NODES, TEMPLATE_LABELS
 
@@ -357,7 +357,7 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
         while buttons is not None:
             remaining = bounty_deadline - time.monotonic()
             if remaining <= 0:
-                report_failure("悬赏协作邀请未能关闭", frame=frame)
+                report_game_stall("悬赏协作邀请未能关闭", frame=frame)
                 return frame, False
             _wait(min(BOUNTY_RECHECK_DELAY, remaining), stop_event)
             frame = DEVICE.screenshot()
@@ -461,9 +461,9 @@ def _wait_for_page(expected, timeout, stop_event, *, previous=None, click_callba
     if previous is not None:
         _, node, _, template = previous
         label = node or TEMPLATE_LABELS[template]
-        report_failure(f"点击「{label}」后，等待下一界面超时（已补点 {retries} 次）")
+        report_game_stall(f"点击「{label}」后，等待下一界面超时（已补点 {retries} 次）")
     else:
-        report_failure("等待六道之门界面超时")
+        report_game_stall("等待六道之门界面超时")
     return None
 
 
@@ -552,7 +552,7 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
                 _wait(MAP_POLL_INTERVAL, stop_event)
                 timeout = reselect_deadline - time.monotonic()
                 if timeout <= 0:
-                    report_failure("等待安全选岛位置超时")
+                    report_game_stall("等待安全选岛位置超时")
                     return False
                 expected, previous = ROUTE_PAGES, None
                 continue

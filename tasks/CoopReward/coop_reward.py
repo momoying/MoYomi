@@ -21,6 +21,7 @@ from module.logging import TaskLogger
 
 
 from tasks.CoopReward.assets import CoopRewardAssets
+from tasks.CoopReward.settlement import click_random_finish_side, rapid_click_victory_transition
 
 ASSETS = CoopRewardAssets
 TEMPLATES = ASSETS.TEMPLATES
@@ -34,8 +35,6 @@ BONUS_SWIPE_START_Y_RANGE = ASSETS.BONUS_SWIPE_START_Y_RANGE
 BONUS_SWIPE_END_Y_RANGE = ASSETS.BONUS_SWIPE_END_Y_RANGE
 BONUS_SWIPE_DURATION_RANGE = ASSETS.BONUS_SWIPE_DURATION_RANGE
 BONUS_ACTIVE_MIN_YELLOW_RATIO = ASSETS.BONUS_ACTIVE_MIN_YELLOW_RATIO
-FINISH_BLANK_AREAS = ASSETS.FINISH_BLANK_AREAS
-VICTORY_TRANSITION_CLICK_AREA = ASSETS.VICTORY_TRANSITION_CLICK_AREA
 REWARD_RECOVERY_BUTTONS = ASSETS.REWARD_RECOVERY_BUTTONS
 BONUS_PANEL_BLANK_AREAS = ASSETS.BONUS_PANEL_BLANK_AREAS
 
@@ -65,9 +64,6 @@ REWARD_STALL_SECONDS = 5.0
 REWARD_RECOVERY_WAIT_SECONDS = 15.0
 RETURN_WAIT_SECONDS = 30.0
 MAX_STATE_CLICKS = 3
-
-VICTORY_TRANSITION_CLICK_COUNT = (2, 3)
-VICTORY_TRANSITION_CLICK_INTERVAL = (0.1, 0.3)
 
 Rect = Tuple[int, int, int, int]
 
@@ -716,32 +712,6 @@ def _disable_soul_bonus() -> bool:
     return False
 
 
-def _click_random_finish_side() -> None:
-    side, rect = random.choice(tuple(FINISH_BLANK_AREAS.items()))
-    left, top, right, bottom = rect
-    x = random.randint(left, right)
-    y = random.randint(top, bottom)
-    LOGGER.debug("战斗结算", f"点击 {side}空白区域 ({x}, {y})")
-    DEVICE.click(x, y)
-
-
-def _rapid_click_victory_transition() -> int:
-    """在胜利过渡页右下角快速随机点击 2～3 次。"""
-    click_count = random.randint(*VICTORY_TRANSITION_CLICK_COUNT)
-    left, top, right, bottom = VICTORY_TRANSITION_CLICK_AREA
-    LOGGER.debug("", f"快速跳过胜利过渡页，本次随机点击 {click_count} 次")
-    for click_index in range(1, click_count + 1):
-        x = random.randint(left, right)
-        y = random.randint(top, bottom)
-        LOGGER.debug("胜利过渡", f"右下角快速点击 {click_index}/{click_count} ({x}, {y})")
-        DEVICE.click(x, y)
-        if click_index < click_count:
-            interval = random.uniform(*VICTORY_TRANSITION_CLICK_INTERVAL)
-            LOGGER.debug("", f"快速点击间隔 {interval:.3f} 秒")
-            time.sleep(interval)
-    return click_count
-
-
 def _try_reward_stall_recovery(frame) -> Optional[str]:
     """全屏检查两种交叉剑按钮，点击匹配分数最高的一个。"""
     best_match: Optional[tuple[float, Rect, str]] = None
@@ -807,7 +777,7 @@ def collect_battle_rewards(
                         "识别到协战胜利过渡页，"
                         f"匹配分数 {transition_score:.3f}"
                     )
-                    _rapid_click_victory_transition()
+                    rapid_click_victory_transition(DEVICE)
                     transition_clicked = True
                     transition_seen_at = time.monotonic()
 
@@ -819,7 +789,7 @@ def collect_battle_rewards(
                 if not win_seen:
                     print("战斗胜利")
                     win_seen = True
-                _click_random_finish_side()
+                click_random_finish_side(DEVICE)
                 time.sleep(SCREENSHOT_INTERVAL)
                 frame = None
                 continue

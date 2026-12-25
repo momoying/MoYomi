@@ -6,6 +6,7 @@ import time
 import flet as ft
 
 from tasks.RokuDo.assets import TEMPLATE_LABELS
+from ui_app.components import build_log_view
 from ui_app.constants import COLORS
 
 
@@ -91,7 +92,7 @@ class RokudoPanel:
                                   self.validation,
                                   setting_row("悬赏邀请策略", self.policy), self.stats,
                                   self.issue], spacing=12, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
-        self.log = ft.ListView(expand=True, spacing=6, auto_scroll=True, padding=2)
+        self.log = build_log_view(spacing=6)
         self.empty = ft.Column([ft.Icon(ft.Icons.TERMINAL_ROUNDED, color=COLORS["muted"]),
                                 ft.Text("等待任务启动", color=COLORS["muted"], size=13)],
                                expand=True, alignment=ft.MainAxisAlignment.CENTER,

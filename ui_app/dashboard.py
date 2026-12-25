@@ -684,13 +684,8 @@ class AssistantDashboard(
             on_select=self._autosave_task_settings,
         )
         self.task_settings_message = ft.Text(size=11, color=COLORS["muted"])
-        self.log_view = ft.ListView(expand=True, spacing=5, auto_scroll=True, padding=2)
-        self.tool_log_view = ft.ListView(
-            expand=True,
-            spacing=5,
-            auto_scroll=True,
-            padding=2,
-        )
+        self.log_view = build_log_view()
+        self.tool_log_view = build_log_view()
         self.tool_status = ft.Text(
             "等待启动",
             size=12,

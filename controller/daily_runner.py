@@ -15,14 +15,13 @@ from controller.state_store import *
 from controller.scheduler import *
 from controller.task_services import (
     _invoke_task_runner,
-    _invoke_account_action,
     _run_task_recovery,
     _services_from_runtime_settings,
 )
 from controller.weekly_runner import run_weekly
 from module.diagnostics import capture_error_screenshot
 from module.notifications import maybe_send_detection_summary
-from module.task_execution import run_task_call
+from controller.game_recovery import login_item, prepare_login, restart_and_relogin
 
 
 def run(
@@ -130,46 +129,10 @@ def run(
         _emit_event(event_callback, "error", phase="load_modules", message=str(exc))
         return False
 
-    if services.startup_recovery is not None:
-        first_item = work_queue[0]
-        recovery_screenshot = None
-        try:
-            recovery_result, report = run_task_call(services.startup_recovery, stop_event=stop_event, finish_current=True)
-            if report.cancelled:
-                _emit_event(event_callback, "controller_stopped")
-                return False
-            if report.exception:
-                raise report.exception
-            recovery_success = bool(
-                getattr(recovery_result, "success", recovery_result)
-            )
-            recovery_screenshot = getattr(recovery_result, "screenshot", None)
-            recovery_message = str(
-                getattr(recovery_result, "reason", "启动界面恢复失败")
-            )
-        except Exception as exc:
-            recovery_success = False
-            recovery_message = f"启动界面恢复发生异常：{exc}"
-        if not recovery_success:
-            if not recovery_screenshot:
-                frame = getattr(recovery_result, "frame", None) if report.exception is None else report.frame
-                if frame is None:
-                    frame = report.frame
-                capture_error_screenshot("startup_recovery", report.stage or "failed",
-                                         **({"frame": frame} if frame is not None else {}))
-            print(f"[ERROR] {recovery_message}")
-            _emit_event(
-                event_callback,
-                "error",
-                account=first_item.account_name,
-                system=first_item.system,
-                phase="startup_recovery",
-                message=recovery_message,
-            )
-            return False
+    if not prepare_login(services, work_queue[0], stop_event, event_callback, capture_error_screenshot):
+        return False
 
     previous_account: Optional[str] = None
-    first_login = True
 
     for work_item in work_queue:
         account_name = work_item.account_name
@@ -225,71 +188,8 @@ def run(
             region=region,
             phase="select_account",
         )
-        if first_login:
-            # 中控默认从登录页启动；若该账号已经选中，Switch 不会展开列表。
-            account_outcome = _invoke_account_action(
-                services.select_account, account_name, False, stop_event=stop_event,
-            )
-        elif previous_account != account_name:
-            account_outcome = _invoke_account_action(
-                services.select_account, account_name, True, stop_event=stop_event,
-            )
-        else:
-            # 同一账号的第二系统：退出后沿用当前账号，无需重复选择账号。
-            account_outcome = _invoke_account_action(services.exit_to_login, stop_event=stop_event)
-
-        selected = (account_outcome.result or account_name) if account_outcome.completed else None
-
-        if selected is None:
-            if account_outcome.failure_kind == "cancelled":
-                _emit_event(event_callback, "controller_stopped")
-                return False
-            message = f"无法选中账号 {account_name}；{account_outcome.stage or '账号切换'}：{account_outcome.reason or '执行失败'}"
-            if not (stop_event is not None and stop_event.is_set()):
-                capture_error_screenshot("account_switch", account_outcome.stage or "select_failed",
-                                         **({"frame": account_outcome.frame} if account_outcome.frame is not None else {}))
-            print(f"[ERROR] {message}")
-            _emit_event(
-                event_callback,
-                "error",
-                account=account_name,
-                system=system,
-                phase="select_account",
-                message=message,
-            )
-            return False
-        if stop_event is not None and stop_event.is_set():
-            _emit_event(event_callback, "controller_stopped")
-            return False
-        _emit_event(
-            event_callback,
-            "account_phase",
-            account=account_name,
-            system=system,
-            phase="sign_in",
-        )
-        login_outcome = _invoke_account_action(services.sign_in, system, region, stop_event=stop_event)
-        if not login_outcome.completed:
-            if login_outcome.failure_kind == "cancelled":
-                _emit_event(event_callback, "controller_stopped")
-                return False
-            message = (
-                f"{account_name} / {system} / {REGION_LABELS[region]} 登录失败"
-                f"；{login_outcome.stage or '登录'}：{login_outcome.reason or '执行失败'}"
-            )
-            if not (stop_event is not None and stop_event.is_set()):
-                capture_error_screenshot("account_sign", login_outcome.stage or "login_failed",
-                                         **({"frame": login_outcome.frame} if login_outcome.frame is not None else {}))
-            print(f"[ERROR] {message}")
-            _emit_event(
-                event_callback,
-                "error",
-                account=account_name,
-                system=system,
-                region=region,
-                phase="sign_in",
-                message=message,
-            )
+        if login_item(services, work_item, previous_account, stop_event, event_callback,
+                      capture_error_screenshot) is None:
             return False
 
         for task_work in active_tasks:
@@ -312,7 +212,6 @@ def run(
                 return False
 
         previous_account = account_name
-        first_login = False
 
     print("\n全部账号与系统的到期任务已处理完成")
     try_detection_notification(now_provider())
@@ -391,6 +290,15 @@ def _execute_task(
             )
 
         heart_progress_callback = save_heart_progress
+    restart_attempted = False
+
+    def restart_once(*, only_if_exited=False):
+        nonlocal restart_attempted
+        if restart_attempted:
+            return False
+        restart_attempted = True
+        return restart_and_relogin(services, work_item, stop_event, event_callback, only_if_exited=only_if_exited)
+
     for run_index in range(1, run_count + 1):
         if stop_event is not None and stop_event.is_set():
             print("Daily 中控已安全停止")
@@ -430,7 +338,8 @@ def _execute_task(
             )
 
         max_attempts = max(1, services.task_recovery_retries + 1)
-        for attempt_index in range(1, max_attempts + 1):
+        # 普通恢复耗尽时仍允许一次成功重登后的续跑。
+        for attempt_index in range(1, max_attempts + 2):
             failure_stage = "failed"
             try:
                 outcome = _invoke_task_runner(
@@ -453,9 +362,18 @@ def _execute_task(
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
-                outcome = TaskResult(completed=False)
+                outcome = TaskResult(completed=False, failure_kind="exception")
                 failure_message = f"{label}发生异常: {exc}"
                 failure_stage = "exception"
+
+            # 只有任务或收尾失败才查询前台。确认退出后跳过庭院恢复，仍按原规则保存已结算进度。
+            if ((not outcome.completed or outcome.recovery_reason is not None)
+                    and outcome.failure_kind is None and services.game_exit_reason is not None
+                    and not (stop_event is not None and stop_event.is_set())):
+                exit_reason = services.game_exit_reason()
+                if exit_reason:
+                    print(f"[WARN] {exit_reason}，跳过庭院恢复")
+                    outcome = replace(outcome, failure_kind="crash", reason=exit_reason)
 
             if (coop_battle_recorded and not outcome.completed
                     and (outcome.failure_kind != "device" or run_index == run_count)):
@@ -463,7 +381,7 @@ def _execute_task(
                     outcome, completed=True, result=COOP_BATTLE_COMPLETED_RECOVERY_REQUIRED,
                     recovery_reason="本场协战已结算并保存，但收尾未完成",
                 )
-            if outcome.failure_kind == "device" and heart_progress_callback is not None:
+            if outcome.failure_kind in ("device", "crash") and heart_progress_callback is not None:
                 completed, target = battle_progress(system_state, HEART_TEAM_TASK, now_provider())
                 if target and completed >= target:
                     outcome = replace(outcome, completed=True, result=HEART_TEAM_BATTLES_COMPLETED_CLEANUP_FAILED,
@@ -505,15 +423,18 @@ def _execute_task(
                             COOP_REWARD_TASK
                         )
                     )
-                    if cleanup_recovery is None:
+                    if outcome.failure_kind == "crash":
+                        recovered = restart_once(only_if_exited=True)
+                        recovery_message = "已重开游戏并重新登录" if recovered else "游戏闪退后无法重新登录"
+                    elif cleanup_recovery is None:
                         print(
                             "[ERROR] 本场协战已经完成但未配置专属退场恢复"
                         )
                         return None
-                    recovered, recovery_message = _run_task_recovery(
-                        cleanup_recovery,
-                        stop_event,
-                    )
+                    else:
+                        recovered, recovery_message = _run_task_recovery(
+                            cleanup_recovery, stop_event, on_failure=restart_once,
+                        )
                     if not recovered:
                         print(
                             "[ERROR] 本场协战已经完成并保存进度，但"
@@ -546,94 +467,46 @@ def _execute_task(
                 task_name,
                 services.task_timeout_recovery,
             )
-            if outcome.failure_kind == "device":
-                failure_recovery = None
-            can_recover = (
-                attempt_index <= services.task_recovery_retries
-                and failure_recovery is not None
-                and not (
-                    stop_event is not None and stop_event.is_set()
-                )
-            )
-            if not can_recover:
-                can_cleanup_before_stop = (
-                    failure_recovery is not None
-                    and not (
-                        stop_event is not None and stop_event.is_set()
-                    )
-                )
-                if can_cleanup_before_stop:
-                    print(
-                        f"[WARN] {label}已无剩余重试次数，"
-                        "停止前先恢复到庭院"
-                    )
+            retry_available = attempt_index < max_attempts
+            attempted_before = restart_attempted
+            phase = "task"
+            if outcome.failure_kind == "crash" or (
+                failure_recovery is not None and outcome.failure_kind != "device"
+            ):
+                if retry_available or outcome.failure_kind == "crash":
+                    phase = "task_recovery"
+                    print(f"[WARN] {failure_message}，尝试恢复当前任务")
+                    _emit_event(event_callback, "task_recovery_started", account=account_name,
+                                system=system, task=task_name, message=failure_message)
+                else:
+                    print(f"[WARN] {label}已无剩余重试次数，停止前先恢复到庭院")
+                if outcome.failure_kind == "crash":
+                    recovered = restart_once(only_if_exited=True)
+                    recovery_message = "已重开游戏并重新登录" if recovered else "游戏退出后无法恢复"
+                else:
                     recovered, recovery_message = _run_task_recovery(
-                        failure_recovery,
-                        stop_event,
+                        failure_recovery, stop_event,
+                        on_failure=restart_once if outcome.failure_kind is None else None,
                     )
-                    if recovered:
-                        print(
-                            f"[INFO] {recovery_message}；"
-                            f"{label}仍按失败处理，不写入完成时间"
-                        )
-                    else:
-                        failure_message = (
-                            f"{failure_message}；{recovery_message}"
-                        )
-                print(f"[ERROR] {failure_message}，不写入完成时间")
-                _emit_event(
-                    event_callback,
-                    "error",
-                    account=account_name,
-                    system=system,
-                    task=task_name,
-                    phase="task",
-                    message=failure_message,
-                    task_stage=outcome.stage,
-                )
-                return None
+                if not recovered:
+                    failure_message = f"{failure_message}；{recovery_message}"
+                elif retry_available or (restart_attempted and not attempted_before):
+                    print(f"[INFO] {recovery_message}，重新执行{label}")
+                    _emit_event(event_callback, "task_recovered", account=account_name,
+                                system=system, task=task_name, message=recovery_message)
+                    continue
+                else:
+                    print(f"[INFO] {recovery_message}，{label}仍按失败处理")
 
-            print(
-                f"[WARN] {failure_message}，开始第 "
-                f"{attempt_index}/{services.task_recovery_retries} 次"
-                "恢复并重试当前任务"
-            )
-            _emit_event(
-                event_callback,
-                "task_recovery_started",
-                account=account_name,
-                system=system,
-                task=task_name,
-                message=failure_message,
-            )
-            recovered, recovery_message = _run_task_recovery(
-                failure_recovery,
-                stop_event,
-            )
-            if not recovered:
-                message = f"{failure_message}；{recovery_message}"
-                print(f"[ERROR] {message}")
-                _emit_event(
-                    event_callback,
-                    "error",
-                    account=account_name,
-                    system=system,
-                    task=task_name,
-                    phase="task_recovery",
-                    message=message,
-                )
+            if stop_event is not None and stop_event.is_set():
+                _emit_event(event_callback, "controller_stopped")
                 return None
-            print(f"[INFO] {recovery_message}，重新执行{label}")
-            _emit_event(
-                event_callback,
-                "task_recovered",
-                account=account_name,
-                system=system,
-                task=task_name,
-                message=recovery_message,
-            )
+            print(f"[ERROR] {failure_message}，不写入完成时间")
+            _emit_event(event_callback, "error", account=account_name, system=system, task=task_name,
+                        phase=phase, message=failure_message, task_stage=outcome.stage)
+            return None
 
-    return outcome
+    return replace(outcome, restart_attempted=restart_attempted)
 
 
 def _save_task_result(
@@ -717,7 +590,15 @@ def _recover_completed_task(
         if outcome.stage:
             cleanup_failure = f"{outcome.stage}：{cleanup_failure}"
     if cleanup_failure is not None:
-        if task_name == HEART_TEAM_TASK or outcome.failure_kind == "device":
+        def restart_after_cleanup():
+            return not outcome.restart_attempted and restart_and_relogin(
+                services, work_item, stop_event, event_callback,
+                only_if_exited=outcome.failure_kind == "crash",
+            )
+
+        if task_name == HEART_TEAM_TASK or outcome.failure_kind in ("device", "crash"):
+            if outcome.failure_kind in (None, "crash") and restart_after_cleanup():
+                return True
             message = f"{cleanup_failure}；已保存战斗进度和完成时间，停止后续任务"
             print(f"[ERROR] {message}")
             _emit_event(
@@ -760,8 +641,7 @@ def _recover_completed_task(
             return False
 
         recovered, recovery_message = _run_task_recovery(
-            completion_recovery,
-            stop_event,
+            completion_recovery, stop_event, on_failure=restart_after_cleanup,
         )
         if not recovered:
             message = (

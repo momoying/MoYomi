@@ -773,7 +773,9 @@ class ToolsPageMixin:
 
 
     def _tool_worker(self, tool_name: str) -> None:
+        from module.game_restart import GameExited
         from module.task_execution import ExecutionReport, ScreenshotUnavailable, run_task_call
+        from ui_app.tool_sessions import restart_failed_tool
 
         def log(level, message):
             if tool_name != "rokudo":
@@ -861,7 +863,7 @@ class ToolsPageMixin:
                 with automation.touch_session(self.settings.get("touch_method")):
                     result, report = run_task_call(runner, stop_event=self.tool_stop_event)
                 if (report.exception is not None and not report.cancelled
-                        and not isinstance(report.exception, ScreenshotUnavailable)):
+                        and not isinstance(report.exception, (ScreenshotUnavailable, GameExited))):
                     raise report.exception
                 success = bool(getattr(result, "completed", result)) or report.cancelled
                 if not success:
@@ -892,6 +894,11 @@ class ToolsPageMixin:
                     )
                 except Exception as exc:
                     log("ERROR", f"报错截图保存失败：{exc}")
+                if previous_interval is not None:
+                    message = restart_failed_tool(automation, report, self.tool_stop_event)
+                    if message:
+                        failure_reason = f"{failure_reason}。{message}"
+                        log("WARN", message)
             if previous_interval is not None:
                 try:
                     from module import automation

@@ -24,6 +24,7 @@ class ExecutionReport:
     exception: Optional[Exception] = field(default=None, repr=False, compare=False)
     cancelled: bool = False
     stop_event: Any = field(default=None, repr=False, compare=False)
+    game_stalled: bool = False
 
 
 _CURRENT: ContextVar[Optional[ExecutionReport]] = ContextVar("task_execution", default=None)
@@ -44,6 +45,7 @@ def set_stage(stage: str) -> None:
         report.stage = stage
         report.reason = None
         report.failure_frame = None
+        report.game_stalled = False
 
 
 def record_frame(frame: Any) -> None:
@@ -61,6 +63,15 @@ def report_failure(reason: Optional[str] = None, *, frame: Any = None) -> None:
         if report.reason and report.frame is not None:
             copy = getattr(report.frame, "copy", None)
             report.failure_frame = copy() if callable(copy) else report.frame
+
+
+def report_game_stall(reason=None, *, frame=None) -> None:
+    """工具已用尽界面复查机会，区分卡死和正常战败、参数错误等结束原因。"""
+    report = _CURRENT.get()
+    if report is not None:
+        report.game_stalled = True
+        if reason is not None:
+            report_failure(reason, frame=frame)
 
 
 def check_stopped() -> None:

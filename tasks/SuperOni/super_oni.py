@@ -14,7 +14,7 @@ from module import automation as utils
 from module.base.device import TaskDevice
 from module.logging import TaskLogger
 from module.ocr import OCR_LOCK, create_ocr
-from module.task_execution import TaskCancelled, check_stopped, report_failure
+from module.task_execution import TaskCancelled, check_stopped, report_failure, report_game_stall
 from tasks.SuperOni.assets import SuperOniAssets as ASSETS
 
 
@@ -258,9 +258,12 @@ def run(stop_event=None, progress_callback=None, enable_bonus=True):
         if progress_callback is not None:
             progress_callback({"stage": stage, "tickets": current_tickets, "attempts": attempts})
 
-    def fail(reason, frame=None):
+    def fail(reason, frame=None, *, stalled=False):
         progress("已停止：" + reason)
-        report_failure(reason, frame=frame)
+        if stalled:
+            report_game_stall(reason, frame=frame)
+        else:
+            report_failure(reason, frame=frame)
         LOGGER.error("运行", reason)
         return False
 
@@ -283,7 +286,8 @@ def run(stop_event=None, progress_callback=None, enable_bonus=True):
         while stop_event is None or not stop_event.is_set():
             if time.monotonic() >= deadline:
                 return fail({"entry": "请停留在觉醒一层界面后启动", "battle": "战斗超时，或未能进入战斗",
-                             "reward": "未能确认奖励页票数", "return": "未能返回觉醒一层"}[phase])
+                             "reward": "未能确认奖励页票数", "return": "未能返回觉醒一层"}[phase],
+                            stalled=phase in ("battle", "return"))
             utils.config["screenshot_speed"] = BATTLE_SCREENSHOT_INTERVAL if phase == "battle" else SCREENSHOT_INTERVAL
             frame = pending_frame if pending_frame is not None else DEVICE.screenshot()
             pending_frame = None
@@ -337,7 +341,7 @@ def run(stop_event=None, progress_callback=None, enable_bonus=True):
                     lambda image: _awakening_challenge(image) is not None, transition_deadline, stop_event,
                     interval=REWARD_RETRY_INTERVAL, on_retry=retry_reward)
                 if pending_frame is None:
-                    return fail(f"关闭奖励页后等待 {TRANSITION_TIMEOUT:g} 秒仍未出现觉醒一层挑战按钮")
+                    return fail(f"关闭奖励页后等待 {TRANSITION_TIMEOUT:g} 秒仍未出现觉醒一层挑战按钮", stalled=True)
                 continue
 
             if _matches(frame, ASSETS.I_VICTORY) is not None and phase != "return":
@@ -345,7 +349,7 @@ def run(stop_event=None, progress_callback=None, enable_bonus=True):
                     phase = "reward"
                     deadline = time.monotonic() + PAGE_TIMEOUT
                 if victory_batches >= 3:
-                    return fail("胜利页点击后仍未出现奖励页", frame)
+                    return fail("胜利页点击后仍未出现奖励页", frame, stalled=True)
                 victory_batches += 1
                 progress("胜利，打开宝箱奖励")
                 pending_frame = _advance(frame, ASSETS.I_VICTORY, (2, 3), (ASSETS.C_VICTORY_BLANK,), stop_event)
@@ -392,7 +396,7 @@ def run(stop_event=None, progress_callback=None, enable_bonus=True):
             pending_frame = _wait_for_page(frame, lambda image: _awakening_challenge(image) is None,
                                            transition_deadline, stop_event)
             if pending_frame is None:
-                return fail(f"点击挑战后等待 {TRANSITION_TIMEOUT:g} 秒，挑战按钮仍未消失，已停止")
+                return fail(f"点击挑战后等待 {TRANSITION_TIMEOUT:g} 秒，挑战按钮仍未消失，已停止", stalled=True)
             phase = "battle"
             deadline = time.monotonic() + BATTLE_TIMEOUT
             progress("战斗中")

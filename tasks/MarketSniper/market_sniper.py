@@ -16,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from module import automation as utils
 from module.base.device import TaskDevice
 from module.logging import TaskLogger
+from module.task_execution import report_game_stall
 from tasks.MarketSniper.assets import MarketSniperAssets
 
 
@@ -115,6 +116,7 @@ def _wait_for_listing(stop_event, timeout: float):
             return state, rect
         time.sleep(SCREENSHOT_INTERVAL)
     if not _stopped(stop_event):
+        report_game_stall()
         print(
             f"[ERROR] 等待寄售列表超时，最高匹配分数 "
             f"{_score_text(best_score)}"
@@ -147,6 +149,7 @@ def _wait_for_template(name: str, stop_event, timeout: float, *, visible: bool):
             return rect, True
         time.sleep(SCREENSHOT_INTERVAL)
     if not _stopped(stop_event):
+        report_game_stall()
         expectation = "出现" if visible else "关闭"
         print(
             f"[ERROR] 购买弹窗未能确认{expectation}，最高匹配分数 "

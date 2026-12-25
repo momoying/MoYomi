@@ -11,6 +11,7 @@ from unittest.mock import ANY, Mock, call, patch
 from controller import daily_runner, state_store, task_services, weekly_runner
 from controller.constants import (
     BOUNTY_TASK,
+    CONSIGNMENT_ALREADY_PURCHASED,
     CONSIGNMENT_HOUSE_TASK,
     COOP_BATTLE_COMPLETED_RECOVERY_REQUIRED,
     COOP_REWARD_TASK,
@@ -28,6 +29,7 @@ from controller.constants import (
 from controller.types import ControllerServices, TaskWork, WorkItem
 from ui_app.components import AccountCardView
 from ui_app.pages.daily import DailyPageMixin
+from module.game_restart import GameExited
 from module.logging import TaskLogger
 from module.task_execution import ScreenshotUnavailable, record_frame
 from tasks.Mail import mail
@@ -127,6 +129,145 @@ class ControllerExecutionTests(unittest.TestCase):
         )
         self.assertEqual(card.task_views[HEART_TEAM_TASK].status, "done")
         self.assertEqual(card.status, "done")
+
+    def test_failed_recovery_relogs_original_account_even_when_no_retry_left(self):
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.task_recovery_retries = 0
+        self.services.task_timeout_recovery = Mock(return_value=False)
+        self.services.select_account = Mock(return_value="account")
+        self.services.sign_in = Mock(return_value=True)
+        self.services.task_runners[MAIL_TASK] = Mock(side_effect=[False, True])
+        self.assertTrue(self.run_daily([TaskWork(MAIL_TASK, 1)]))
+        self.services.restart_to_login.assert_called_once()
+        self.assertEqual(self.services.select_account.call_args_list, [call("account", False)] * 2)
+        self.assertEqual(self.services.sign_in.call_args_list, [call("IOS", SAME_REGION)] * 2)
+
+    def test_foreground_check_only_on_failure_and_precedes_recovery(self):
+        calls = Mock()
+        self.services.game_exit_reason = calls.foreground
+        self.services.task_timeout_recovery = calls.recover
+        self.services.restart_to_login = calls.restart
+        self.services.task_runners[MAIL_TASK] = calls.task
+        calls.task.side_effect = [False, True]
+        calls.foreground.return_value = None
+        calls.recover.return_value = True
+        self.assertTrue(self.run_daily([TaskWork(MAIL_TASK, 1)]))
+        self.assertEqual(calls.mock_calls, [call.task(), call.foreground(), call.recover(None), call.task()])
+
+    def test_exit_detected_at_timeout_skips_courtyard_and_rechecks_before_restart(self):
+        self.services.game_exit_reason = Mock(return_value="检测到模拟器桌面")
+        self.services.task_timeout_recovery = Mock()
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.task_runners[MAIL_TASK] = Mock(side_effect=[False, True])
+        self.assertTrue(self.run_daily([TaskWork(MAIL_TASK, 1)]))
+        self.services.game_exit_reason.assert_called_once_with()
+        self.services.task_timeout_recovery.assert_not_called()
+        self.services.restart_to_login.assert_called_once_with(None, only_if_exited=True)
+
+    def test_crash_during_login_then_resume(self):
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.sign_in = Mock(side_effect=[GameExited(), True])
+        self.services.task_runners[MAIL_TASK] = Mock(return_value=True)
+        self.assertTrue(self.run_daily([TaskWork(MAIL_TASK, 1)]))
+        self.services.restart_to_login.assert_called_once()
+        self.services.task_runners[MAIL_TASK].assert_called_once()
+
+    def test_same_task_crashes_twice_stops(self):
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.task_runners[MAIL_TASK] = Mock(side_effect=GameExited())
+        self.assertFalse(self.run_daily([TaskWork(MAIL_TASK, 1)]))
+        self.services.restart_to_login.assert_called_once()
+        self.assertEqual(self.services.task_runners[MAIL_TASK].call_count, 2)
+
+    def test_startup_on_desktop_returns_to_login_before_selecting_account(self):
+        self.services.startup_recovery = Mock(return_value=False)
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.task_runners[MAIL_TASK] = Mock(return_value=True)
+        self.assertTrue(self.run_daily([TaskWork(MAIL_TASK, 1)]))
+        self.services.restart_to_login.assert_called_once_with(None, only_if_exited=True)
+
+    def test_stop_during_recovery_cancels_restart(self):
+        stop = threading.Event()
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.task_timeout_recovery = lambda event: event.set()
+        self.services.task_runners[MAIL_TASK] = Mock(return_value=False)
+        self.assertFalse(self.run_daily([TaskWork(MAIL_TASK, 1)], stop_event=stop))
+        self.services.restart_to_login.assert_not_called()
+        self.assertEqual(self.events[-1]["type"], "controller_stopped")
+
+    def test_failed_relogin_does_not_repeat_task_or_restart(self):
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.sign_in = Mock(side_effect=[True, False])
+        self.services.task_runners[MAIL_TASK] = Mock(side_effect=GameExited())
+        with patch("controller.game_recovery.capture_error_screenshot"):
+            self.assertFalse(self.run_daily([TaskWork(MAIL_TASK, 1)]))
+        self.services.restart_to_login.assert_called_once()
+        self.services.task_runners[MAIL_TASK].assert_called_once()
+
+    def test_no_restart_for_device_or_unrecorded_settlement(self):
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.task_runners[MAIL_TASK] = Mock(side_effect=[ScreenshotUnavailable(), False, False])
+        self.services.task_timeout_recovery = Mock(side_effect=[
+            ScreenshotUnavailable(), SimpleNamespace(success=False, failure_code="settlement_unrecorded"),
+        ])
+        for _ in range(3):
+            self.assertFalse(self.run_daily([TaskWork(MAIL_TASK, 1)]))
+        self.services.restart_to_login.assert_not_called()
+
+    def test_crash_after_coop_progress_reenters_next_battle(self):
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.task_completion_recoveries[COOP_REWARD_TASK] = Mock(return_value=False)
+        calls = []
+        def coop(**kwargs):
+            calls.append((kwargs["enable_bonus"], kwargs["disable_bonus_after"]))
+            kwargs["on_battle_completed"]()
+            if len(calls) == 1:
+                raise GameExited()
+            return True
+        self.services.task_runners[COOP_REWARD_TASK] = coop
+        self.assertTrue(self.run_daily([TaskWork(COOP_REWARD_TASK, 2)]))
+        self.assertEqual(calls, [(True, False), (True, True)])
+        self.services.restart_to_login.assert_called_once()
+
+    def test_heart_resume_does_not_repeat_recorded_battles(self):
+        self.services.restart_to_login = Mock(return_value=True)
+        seen = []
+        def heart(**kwargs):
+            seen.append(kwargs["completed_battles"])
+            if len(seen) == 1:
+                kwargs["on_battle_completed"](3, 20)
+                raise GameExited()
+            return True
+        self.services.task_runners[HEART_TEAM_TASK] = heart
+        self.assertTrue(self.run_daily([TaskWork(HEART_TEAM_TASK, 1)]))
+        self.assertEqual(seen, [0, 3])
+
+    def test_crash_after_last_heart_battle_moves_to_next_task(self):
+        def heart(**kwargs):
+            kwargs["on_battle_completed"](20, 20)
+            raise GameExited()
+
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.task_runners = {HEART_TEAM_TASK: Mock(side_effect=heart), MAIL_TASK: Mock(return_value=True)}
+        self.assertTrue(self.run_daily([TaskWork(HEART_TEAM_TASK, 1), TaskWork(MAIL_TASK, 1)]))
+        self.services.restart_to_login.assert_called_once()
+        self.services.task_runners[HEART_TEAM_TASK].assert_called_once()
+        self.services.task_runners[MAIL_TASK].assert_called_once()
+        self.assertIsNotNone(state_store.task_record_time(self.saved_system(), HEART_TEAM_TASK))
+
+    def test_weekly_rechecks_original_region(self):
+        self.services.restart_to_login = Mock(return_value=True)
+        self.services.sign_in = Mock(return_value=True)
+        self.services.task_runners[CONSIGNMENT_HOUSE_TASK] = Mock(side_effect=[
+            GameExited(), CONSIGNMENT_ALREADY_PURCHASED,
+        ])
+        item = WorkItem("account", "IOS", (TaskWork(CONSIGNMENT_HOUSE_TASK, 1),), CROSS_REGION)
+        with patch.object(weekly_runner, "build_weekly_work_queue", return_value=[item]):
+            self.assertTrue(weekly_runner.run_weekly(
+                status_path=self.path, weekly_status_path=self.weekly_path, services=self.services,
+                now_provider=lambda: NOW, event_callback=self.events.append,
+            ))
+        self.assertEqual(self.services.sign_in.call_args_list, [call("IOS", CROSS_REGION)] * 2)
 
     def test_failure_recovers_and_retries_before_saving_completion(self):
         runner = Mock(side_effect=[RuntimeError("test failure"), True])

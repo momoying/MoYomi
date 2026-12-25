@@ -12,7 +12,7 @@ import numpy as np
 from module import automation, recovery, startup
 from module.base.device import TaskDevice
 from module.logging import TaskLogger
-from module.task_execution import ScreenshotUnavailable, current_stage, record_frame, run_task_call
+from module.task_execution import ScreenshotUnavailable, current_stage, record_frame, report_game_stall, run_task_call
 from controller import task_services
 from ui_app.pages.tools import ToolsPageMixin
 from ui_app.settings_store import DEFAULT_SETTINGS
@@ -195,6 +195,31 @@ class ExecutionReportTests(unittest.TestCase):
 
 
 class ToolReportTests(unittest.TestCase):
+    def test_stalled_tool_saves_frame_before_restart_and_waits_for_manual_start(self):
+        order = []
+        def task(stop_event):
+            order.append("run")
+            record_frame(object())
+            report_game_stall("界面超时")
+            return False
+
+        dashboard = SimpleNamespace(
+            settings=dict(DEFAULT_SETTINGS), tool_stop_event=threading.Event(),
+            append_tool_log=Mock(), _report_ui_exception=Mock(), ui_queue=queue.Queue(),
+            _load_tool_module=lambda _: SimpleNamespace(run=task),
+        )
+        with patch.object(automation, "configure_runtime_paths"), \
+             patch.object(automation, "configure_mumu_target", return_value=True), \
+             patch("module.diagnostics.configure_error_screenshots"), \
+             patch("module.diagnostics.capture_error_screenshot", side_effect=lambda *a, **k: order.append("save")), \
+             patch.object(automation, "restart_game", side_effect=lambda event: order.append("restart")):
+            ToolsPageMixin._tool_worker(dashboard, "story_skip")
+        self.assertEqual(order, ["run", "save", "restart"])
+        event, payload = dashboard.ui_queue.get_nowait()
+        self.assertEqual(event, "tool_finished")
+        self.assertFalse(payload["success"])
+        self.assertIn("工具已暂停", payload["reason"])
+
     def test_tool_failure_exception_and_stop_use_the_same_reporting_boundary(self):
         for mode in ("failure", "exception", "stopped", "stopped_exception"):
             with self.subTest(mode=mode), ExitStack() as stack:

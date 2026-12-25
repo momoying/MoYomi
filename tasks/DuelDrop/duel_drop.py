@@ -7,7 +7,7 @@ import cv2
 from module import automation
 from module.base.device import TaskDevice
 from module.ocr import OCR_LOCK, create_ocr
-from module.task_execution import TaskCancelled, check_stopped, report_failure, set_stage
+from module.task_execution import TaskCancelled, check_stopped, report_failure, set_stage, report_game_stall
 from tasks.DuelDrop.assets import DuelDropAssets as ASSETS
 
 
@@ -76,7 +76,7 @@ def run(target, stop_event=None, progress_callback=None):
     while True:
         check()
         if time.monotonic() >= deadline:
-            report_failure(f"{last_progress[0]}超时")
+            report_game_stall(f"{last_progress[0]}超时")
             return False
         frame = DEVICE.screenshot()
         if frame is None or frame.shape[:2] != (720, 1280):
