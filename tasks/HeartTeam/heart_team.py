@@ -39,7 +39,6 @@ TEMPLATES = ASSETS.TEMPLATES
 REGIONS = ASSETS.REGIONS
 MATCH_THRESHOLD = ASSETS.MATCH_THRESHOLD
 MATCH_THRESHOLDS = ASSETS.MATCH_THRESHOLDS
-AWAKENING_RALLY_BUTTON = ASSETS.AWAKENING_RALLY_BUTTON
 AWAKENING_CATEGORY_BUTTON = ASSETS.AWAKENING_CATEGORY_BUTTON
 CREATE_TEAM_BUTTON = ASSETS.CREATE_TEAM_BUTTON
 LEVEL_LIST_BOUNDS = ASSETS.LEVEL_LIST_BOUNDS
@@ -125,6 +124,8 @@ def _take_frame(*, deadline: Optional[float] = None, stop_event=None):
 
 
 def _match(frame, name: str) -> Tuple[Optional[float], Optional[Rect]]:
+    if name == "reserve_confirm" and _match(frame, "reserve_prompt")[1] is None:
+        return None, None
     asset = getattr(ASSETS, f"I_{name.upper()}")
     if asset.region is None:
         raise ValueError(f"任务图片缺少搜索区域: {name}")
@@ -137,7 +138,14 @@ def _match(frame, name: str) -> Tuple[Optional[float], Optional[Rect]]:
         frame=frame,
     )
     if score is None or rect is None or score < threshold:
+        if name in {"confirm", "reserve_confirm"}:
+            # 预存需先确认提示文字。局部模板只在本任务中使用。
+            return _match(frame, "exit_confirm_text")
         return score, None
+    if name == "one_click_reserve":
+        x1, y1, x2, y2 = rect
+        if frame[y1:y2, x1:x2, 2].mean() < ASSETS.RESERVE_BUTTON_MIN_RED:
+            return score, None
     LOGGER.match(
         name,
         name,
@@ -452,8 +460,8 @@ def _confirm_members_and_select_dungeon() -> bool:
         if not _ensure_member_confirmed(slot):
             return False
 
-    print("两名队友均已确认，随机点击“觉醒副本，集结！”按钮")
-    _click_random_region(AWAKENING_RALLY_BUTTON, "觉醒副本集结")
+    if not _wait_and_click("awakening_rally", "觉醒副本集结", PAGE_WAIT_SECONDS):
+        return False
     if not _wait_and_click(
         "dungeon",
         "副本",
@@ -608,7 +616,7 @@ def _create_team_with_retry(timeout: float = PAGE_WAIT_SECONDS) -> bool:
                 f"匹配分数 {create_score:.3f}"
             )
             remaining = max(0.1, deadline - time.monotonic())
-            # _click_and_confirm 会在点击后重新识别；按钮仍在就再次点击。
+            # 创建只点一次，后续截图用于确认按钮已经消失。
             return _click_and_confirm(
                 "create",
                 "创建",
@@ -850,22 +858,6 @@ def _wait_for_template(
     return False
 
 
-def _template_appears(
-    name: str, timeout: float, *, deadline: Optional[float] = None, stop_event=None,
-) -> bool:
-    """静默等待可选页面标志，用于存在两种正常返回路径的场景。"""
-    deadline = _step_deadline(timeout, deadline)
-    while _can_continue(deadline, stop_event):
-        frame = _take_frame(deadline=deadline, stop_event=stop_event)
-        if frame is None or not _can_continue(deadline, stop_event):
-            continue
-        _score, rect = _match(frame, name)
-        if rect is not None:
-            return True
-        _wait_next_frame(deadline, stop_event)
-    return False
-
-
 def _get_ocr_engine():
     """按需加载项目内置 PaddleOCR，避免队长流程承担初始化开销。"""
     global _ocr_engine
@@ -935,36 +927,51 @@ def _read_reserved_stamina(frame) -> Optional[tuple[int, int]]:
 
 def _wait_for_reserved_stamina(
     timeout: float = STAMINA_READ_SECONDS,
+    *, previous: Optional[tuple[int, int]] = None,
 ) -> Optional[tuple[int, int]]:
     deadline = time.monotonic() + timeout
+    unchanged = 0
     while time.monotonic() < deadline:
         frame = _take_frame()
-        if frame is None:
+        if frame is None or _match(frame, "one_click_reserve")[1] is None:
             continue
         value = _read_reserved_stamina(frame)
-        if value is not None:
-            return value
+        if value is None:
+            continue
+        if previous is not None:
+            if value[1] != previous[1] or value[0] < previous[0]:
+                continue
+            if value == previous:
+                # 确认框可能先于数值刷新消失，先复查，不能据旧读数重复预存。
+                unchanged += 1
+                if unchanged < 3:
+                    _wait_next_frame(deadline)
+                    continue
+        return value
     print(f"[ERROR] {timeout:.0f} 秒内未能识别预存体力数值")
     return None
 
 
 def _return_member_to_courtyard() -> bool:
-    """从预存页逐层返回；每次只点一次，避免连续穿透多个页面。"""
-    for step in range(1, 5):
-        if _template_appears("main", 2.0):
+    """预存页、同心队页和组队页共用返回键，每层只点一次。"""
+    pages = ("one_click_reserve", "reserve", "heart_team")
+    next_page = 0
+    deadline = time.monotonic() + RETURN_WAIT_SECONDS
+    while _can_continue(deadline):
+        frame = _take_frame(deadline=deadline)
+        if frame is None:
+            continue
+        if _match(frame, "main")[1] is not None:
             print("成员补存完成，已返回庭院")
             return True
-        if not _wait_and_click(
-            "back",
-            f"成员补存返回（第 {step} 次）",
-            PAGE_WAIT_SECONDS,
-            confirm_disappears=False,
-        ):
-            return False
-        time.sleep(1.0)
-    if _template_appears("main", PAGE_WAIT_SECONDS):
-        print("成员补存完成，已返回庭院")
-        return True
+        _, back = _match(frame, "back")
+        if back is not None:
+            for index in range(next_page, len(pages)):
+                if _match(frame, pages[index])[1] is not None:
+                    _click_rect(back, f"成员补存返回（第 {index + 1} 层）")
+                    next_page = index + 1
+                    break
+        _wait_next_frame(deadline)
     print("[ERROR] 成员补存完成后未能返回庭院")
     return False
 
@@ -990,7 +997,7 @@ def _run_member_reserve(
         return False
     print(
         f"当前预存体力 {current}/{maximum}，缺口 {missing}，"
-        f"需要一键预存 {click_count} 次"
+        f"预计最多一键预存 {click_count} 次"
     )
     for index in range(1, click_count + 1):
         LOGGER.set_stage(f"成员预存第 {index}/{click_count} 次")
@@ -1007,13 +1014,15 @@ def _run_member_reserve(
             PAGE_WAIT_SECONDS,
         ):
             return False
-        time.sleep(SCREENSHOT_INTERVAL)
-
-    LOGGER.set_stage("复核预存体力")
-    final_stamina = _wait_for_reserved_stamina()
-    if final_stamina is None:
-        return False
-    final_current, final_maximum = final_stamina
+        LOGGER.set_stage("复核预存体力")
+        updated = _wait_for_reserved_stamina(previous=stamina)
+        if updated is None:
+            return False
+        previous = stamina
+        stamina = updated
+        if stamina[0] >= stamina[1] or stamina[0] <= previous[0]:
+            break
+    final_current, final_maximum = stamina
     if final_current < 200:
         print(
             "[ERROR] 预存后体力低于最低要求 200："
@@ -1051,7 +1060,7 @@ def _click_exit_team_center(rect: Rect, label: str) -> None:
     DEVICE.click(x, y)
 
 
-def _click_exit_team_until_confirm(
+def _click_exit_team_and_confirm(
     *,
     exit_rect: Optional[Rect],
     label: str,
@@ -1081,19 +1090,18 @@ def _click_exit_team_until_confirm(
     if not _can_continue(deadline, stop_event):
         return False
     _click_exit_team_center(current_rect, label)
-    if _template_appears(
-        "confirm", EXIT_TEAM_CONFIRM_APPEAR_SECONDS,
+    # 不先探测再重新截屏，直接在确认键命中的这一帧定位并点击。
+    LOGGER.set_stage("确认退出集结")
+    return _wait_and_click(
+        "confirm", f"{label}确认", EXIT_TEAM_CONFIRM_APPEAR_SECONDS,
         deadline=deadline, stop_event=stop_event,
-    ):
-        print(f"{label}点击已生效，退出确认框已经出现")
-        return True
-    print(f"[ERROR] {label}点击一次后未出现确认框，停止当前流程")
-    return False
+    )
 
 
 def _exit_gathering_to_courtyard(
     *,
     exit_rect: Optional[Rect] = None,
+    confirm_rect: Optional[Rect] = None,
     label_prefix: str = "",
     deadline: Optional[float] = None,
     stop_event=None,
@@ -1105,36 +1113,40 @@ def _exit_gathering_to_courtyard(
     if not _can_continue(deadline, stop_event):
         return False
     prefix = f"{label_prefix}" if label_prefix else ""
-    if not _click_exit_team_until_confirm(
+    if confirm_rect is not None:
+        if not _click_and_confirm(
+            "confirm", f"{prefix}退出组队确认", confirm_rect, EXIT_TEAM_CONFIRM_APPEAR_SECONDS,
+            deadline=deadline, stop_event=stop_event,
+        ):
+            return False
+    elif not _click_exit_team_and_confirm(
         exit_rect=exit_rect,
         label=f"{prefix}退出组队",
         deadline=deadline,
         stop_event=stop_event,
     ):
         return False
-    LOGGER.set_stage("确认退出集结")
-    if not _wait_and_click(
-        "confirm",
-        f"{prefix}退出组队确认",
-        EXIT_TEAM_CONFIRM_APPEAR_SECONDS,
-        deadline=deadline,
-        stop_event=stop_event,
-    ):
-        return False
-    if _template_appears("main", 5.0, deadline=deadline, stop_event=stop_event):
-        print(f"{prefix}确认退出组队后已经在庭院")
-        return True
-    if not _can_continue(deadline, stop_event):
-        return False
-    print(f"{prefix}确认退出组队后仍在集结页，继续点击左上角返回")
-    LOGGER.set_stage("返回庭院")
-    if not _wait_and_click(
-        "back",
-        f"{prefix}集结页返回",
-        RETURN_WAIT_SECONDS,
-        deadline=deadline,
-        stop_event=stop_event,
-    ):
+    # 庭院和集结页都有可能出现。先确认前景弹窗及顶部横幅消失，再决定是否返回。
+    while _can_continue(deadline, stop_event):
+        frame = _take_frame(deadline=deadline, stop_event=stop_event)
+        if frame is None:
+            continue
+        if _match(frame, "confirm")[1] is None and _match(frame, "exit_team")[1] is None:
+            if _match(frame, "main")[1] is not None:
+                print(f"{prefix}确认退出组队后已经在庭院")
+                return True
+            _, back_rect = _match(frame, "back")
+            if back_rect is not None and _match(frame, "rally")[1] is not None:
+                LOGGER.set_stage("返回庭院")
+                if not _click_and_confirm(
+                    "back", f"{prefix}集结页返回", back_rect, RETURN_WAIT_SECONDS,
+                    deadline=deadline, stop_event=stop_event,
+                ):
+                    return False
+                break
+        _wait_next_frame(deadline, stop_event)
+    else:
+        print(f"[ERROR] {prefix}退出集结后未能确认庭院或同心队页面")
         return False
     if not _wait_for_template(
         "main", "庭院探索灯笼", RETURN_WAIT_SECONDS,
@@ -1147,20 +1159,24 @@ def _exit_gathering_to_courtyard(
 
 def _cleanup_stale_gathering_before_start() -> bool:
     """重试任务前清除全局恢复未解除的同心队集结状态。"""
-    frame = _take_frame()
-    if frame is None:
-        return False
-    score, exit_rect = _match(frame, "exit_team")
-    if exit_rect is None:
-        return True
-    print(
-        "[WARN] 进入同心队前检测到残留集结状态，"
-        f"匹配分数 {score:.3f}，先退出集结再重新开始任务"
-    )
-    return _exit_gathering_to_courtyard(
-        exit_rect=exit_rect,
-        label_prefix="重试前清理/",
-    )
+    # 集结横幅可能比庭院晚一帧出现。仅在确认是退出集结提示时处理已打开的弹窗。
+    for _ in range(2):
+        frame = _take_frame()
+        if frame is None:
+            return False
+        if _match(frame, "exit_gathering_prompt")[1] is not None:
+            _, confirm_rect = _match(frame, "confirm")
+            if confirm_rect is None:
+                print("[ERROR] 已看到退出集结提示，但未能定位确定按钮")
+                return False
+            return _exit_gathering_to_courtyard(confirm_rect=confirm_rect, label_prefix="重试前清理/")
+        score, exit_rect = _match(frame, "exit_team")
+        if exit_rect is not None:
+            print(f"[WARN] 检测到残留集结，匹配分数 {score:.3f}，先退出集结")
+            return _exit_gathering_to_courtyard(
+                exit_rect=exit_rect, label_prefix="重试前清理/",
+            )
+    return True
 
 
 def recover_after_completed_battles(

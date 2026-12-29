@@ -103,10 +103,95 @@ class HeartExitTests(unittest.TestCase):
     def test_exit_x_is_clicked_once_when_confirm_does_not_appear(self):
         rect = (820, 20, 885, 85)
         click = self.enterContext(patch.object(heart, "_click_exit_team_center"))
-        self.enterContext(patch.object(heart, "_template_appears", return_value=False))
+        self.enterContext(patch.object(heart, "_take_frame", return_value=object()))
+        self.enterContext(patch.object(heart, "_match", return_value=(0.0, None)))
 
-        self.assertFalse(heart._click_exit_team_until_confirm(exit_rect=rect, label="退出集结"))
+        self.assertFalse(heart._click_exit_team_and_confirm(exit_rect=rect, label="退出集结"))
         click.assert_called_once_with(rect, "退出集结")
+
+    def test_borderless_confirmation_requires_reserve_prompt_for_member(self):
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        tile = cv2.imdecode(np.frombuffer(heart.ASSETS.I_EXIT_CONFIRM_TEXT.file.read_bytes(), np.uint8), 1)
+        frame[420:458, 704:804] = tile
+        self.assertEqual(heart._match(frame, "confirm")[1], (704, 420, 804, 458))
+        self.assertIsNone(heart._match(frame, "reserve_confirm")[1])
+        prompt = cv2.imdecode(np.frombuffer(heart.ASSETS.I_RESERVE_PROMPT.file.read_bytes(), np.uint8), 1)
+        frame[315:347, 508:634] = prompt
+        self.assertEqual(heart._match(frame, "reserve_confirm")[1], (704, 420, 804, 458))
+
+    def test_reserve_ignores_dimmed_button_and_waits_for_updated_value(self):
+        tile = cv2.imdecode(np.frombuffer(heart.ASSETS.I_ONE_CLICK_RESERVE.file.read_bytes(), np.uint8), 1)
+        page = np.zeros((720, 1280, 3), dtype=np.uint8)
+        h, w = tile.shape[:2]
+        page[490:490+h, 1180:1180+w] = tile
+        self.enterContext(patch.object(heart, "_take_frame", side_effect=[page // 2, page, page]))
+        read = self.enterContext(patch.object(heart, "_read_reserved_stamina",
+                                              side_effect=[(332, 400), (400, 400)]))
+        self.assertEqual(heart._wait_for_reserved_stamina(previous=(332, 400)), (400, 400))
+        self.assertEqual(read.call_count, 2)
+
+    def test_reserve_count_follows_gap_and_stops_if_balance_stalls(self):
+        for readings, count, warn in (
+            ([400], 0, False),
+            ([332, 400], 1, False),
+            ([232, 332, 400], 2, False),
+            ([0, 100, 200, 300, 400], 4, False),
+            ([100, 400], 1, False),
+            ([200, 200], 1, True),
+        ):
+            with (
+                self.subTest(readings=readings),
+                patch.object(heart, "_wait_and_click", return_value=True) as click,
+                patch.object(heart, "_wait_for_reserved_stamina", side_effect=[(n, 400) for n in readings]),
+                patch.object(heart, "_return_member_to_courtyard", return_value=True),
+            ):
+                warnings = []
+                self.assertTrue(heart._run_member_reserve(on_warning=warnings.append))
+                self.assertEqual(bool(warnings), warn)
+                self.assertEqual([c.args[0] for c in click.call_args_list],
+                                 ["reserve"] + ["one_click_reserve", "reserve_confirm"] * count)
+
+    def test_member_back_once_per_visible_page(self):
+        frames = iter([{"back"}, {"one_click_reserve", "back"}, {"one_click_reserve", "back"},
+                       {"reserve", "back"}, {"reserve", "back"}, {"heart_team", "back"}, {"main"}])
+        self.enterContext(patch.object(heart, "_take_frame", side_effect=lambda **kwargs: next(frames)))
+        self.enterContext(patch.object(heart, "_match", side_effect=lambda frame, name:
+            (0.95, (20, 20, 70, 70)) if name in frame else (0.0, None)))
+        click = self.enterContext(patch.object(heart, "_click_rect"))
+        self.assertTrue(heart._return_member_to_courtyard())
+        self.assertEqual(click.call_count, 3)
+
+    def test_awakening_rally_follows_text_across_rows(self):
+        tile = cv2.imdecode(np.frombuffer(heart.ASSETS.I_AWAKENING_RALLY.file.read_bytes(), np.uint8), 1)
+        for y in (324, 406, 488):
+            with self.subTest(y=y):
+                frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                frame[y:y+36, 530:590] = tile
+                self.assertEqual(heart._match(frame, "awakening_rally")[1], (530, y, 590, y+36))
+
+    def test_delayed_banner_and_single_frame_confirm(self):
+        frames = iter([{"main"}, {"main", "exit_team"}, {"confirm", "exit_team"},
+                       {"rally", "back"}, {"rally", "back"}, set(), {"main"}])
+        self.enterContext(patch.object(heart, "_take_frame", side_effect=lambda **kwargs: next(frames)))
+        self.enterContext(patch.object(heart, "_match", side_effect=lambda frame, name:
+            (0.95, (20, 20, 70, 70)) if name in frame else (0.0, None)))
+        click_x = self.enterContext(patch.object(heart, "_click_exit_team_center"))
+        click = self.enterContext(patch.object(heart, "_click_rect"))
+        self.assertTrue(heart._cleanup_stale_gathering_before_start())
+        click_x.assert_called_once()
+        self.assertEqual([c.args[1] for c in click.call_args_list],
+                         ["重试前清理/退出组队确认", "重试前清理/集结页返回"])
+
+    def test_existing_exit_dialog_precedes_background_courtyard_and_banner(self):
+        frames = iter([{"main", "exit_team", "exit_gathering_prompt", "confirm"}, {"main"}, {"main"}])
+        self.enterContext(patch.object(heart, "_take_frame", side_effect=lambda **kwargs: next(frames)))
+        self.enterContext(patch.object(heart, "_match", side_effect=lambda frame, name:
+            (0.95, (20, 20, 70, 70)) if name in frame else (0.0, None)))
+        click_x = self.enterContext(patch.object(heart, "_click_exit_team_center"))
+        click = self.enterContext(patch.object(heart, "_click_rect"))
+        self.assertTrue(heart._cleanup_stale_gathering_before_start())
+        click_x.assert_not_called()
+        click.assert_called_once()
 
     def test_recovery_exit_steps_share_outer_deadline(self):
         state = ["gathering"]

@@ -22,6 +22,8 @@ from typing import Any, Callable, Optional
 import flet as ft
 
 import main as controller
+from controller.heart_teams import HeartTeams
+from ui_app.heart_teams import HeartTeamEditor
 from module.appearance import DEFAULT_ACCENT, extract_monet_palette
 from module.notifications import clear_project_sendkey, get_serverchan_sendkey, set_project_sendkey
 from module import updater
@@ -45,9 +47,11 @@ class SettingsPageMixin:
     }
 
     def _build_settings_page(self) -> ft.Control:
+        self.heart_editor = HeartTeamEditor(self)
         self.settings_sections = {
             "global": self._build_global_settings_panel(),
             "tasks": self._build_task_settings_panel(),
+            "heart": self.heart_editor.panel,
             "wallpaper": self._build_wallpaper_settings_panel(),
             "update": self._build_update_settings_panel(),
         }
@@ -55,15 +59,15 @@ class SettingsPageMixin:
             content=self.settings_sections[self.active_settings_section],
             expand=True,
         )
+        self.settings_viewport = ft.Column(
+            [self.settings_content_host], expand=True,
+            scroll=None if self.active_settings_section == "heart" else ft.ScrollMode.AUTO,
+        )
         return ft.Row(
             [
                 self._build_settings_navigation(),
                 ft.VerticalDivider(width=1, color=COLORS["border"]),
-                ft.Column(
-                    [self.settings_content_host],
-                    expand=True,
-                    scroll=ft.ScrollMode.AUTO,
-                ),
+                self.settings_viewport,
             ],
             spacing=14,
             expand=True,
@@ -75,6 +79,7 @@ class SettingsPageMixin:
         entries = (
             ("global", "全局设置", ft.Icons.SETTINGS_ROUNDED),
             ("tasks", "任务设置", ft.Icons.TUNE_ROUNDED),
+            ("heart", "同心队", ft.Icons.GROUPS_ROUNDED),
             ("wallpaper", "壁纸设置", ft.Icons.WALLPAPER_ROUNDED),
             ("update", "更新设置", ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED),
         )
@@ -123,6 +128,9 @@ class SettingsPageMixin:
         if section not in self.settings_sections:
             return
         self.active_settings_section = section
+        self.settings_viewport.scroll = None if section == "heart" else ft.ScrollMode.AUTO
+        if section == "heart":
+            self.heart_editor.reload()
         self.settings_content_host.content = self.settings_sections[section]
         self._apply_settings_navigation_style()
         self._safe_update()
@@ -385,7 +393,7 @@ class SettingsPageMixin:
                 task_checks,
                 self.heart_team_role_setting,
                 ft.Text(
-                    "队长负责战斗；成员补存会保留随机登录顺序，并在全部角色任务结束后统一收尾执行。",
+                    "已编队角色请在「同心队」中调整身份和开关。队长负责战斗，成员在全部角色任务结束后统一预存。",
                     size=11,
                     color=COLORS["muted"],
                 ),
@@ -560,11 +568,15 @@ class SettingsPageMixin:
 
 
     def _sync_heart_task_checks(self) -> None:
-        for checks, role in (
-            (self.task_settings_checks, self.heart_team_role_setting),
-            (self.cross_region_task_checks, self.cross_region_heart_role),
+        key = self._parse_task_role_key(self.task_settings_role.value)
+        state = self.task_settings_state
+        for region, checks, role in (
+            (controller.SAME_REGION, self.task_settings_checks, self.heart_team_role_setting),
+            (controller.CROSS_REGION, self.cross_region_task_checks, self.cross_region_heart_role),
         ):
             checkbox = checks[controller.HEART_TEAM_TASK]
+            if state and key in HeartTeams(state, region).positions():
+                role.disabled = True
             has_role = role.value in controller.HEART_TEAM_ROLES
             checkbox.disabled = role.disabled or not has_role
             if not has_role:
@@ -1054,3 +1066,7 @@ class SettingsPageMixin:
             control.disabled = disabled
         if hasattr(self, "task_settings_form"):
             self.task_settings_form.disabled = self.running
+        if hasattr(self, "heart_editor"):
+            self.heart_editor.panel.disabled = self.running
+            if not self.running and self.active_settings_section == "heart":
+                self.heart_editor.reload()

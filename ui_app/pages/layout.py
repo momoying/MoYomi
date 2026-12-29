@@ -286,6 +286,8 @@ class LayoutMixin:
         if section not in self.section_pages:
             return
         self.active_section = section
+        if section == "settings" and self.active_settings_section == "heart":
+            self.heart_editor.reload()
         self.content_host.content = self.section_pages[section]
         self._apply_navigation_style()
         if update:

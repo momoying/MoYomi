@@ -462,7 +462,11 @@ def load_state(path: Path = STATUS_PATH) -> tuple[dict[str, Any], bool]:
             migrated = True
         accounts[account_name] = {"systems": systems}
 
-    return {"version": STATUS_VERSION, "accounts": accounts}, migrated
+    state = {"version": STATUS_VERSION, "accounts": accounts}
+    # 旧配置只记录身份，无法据此推断谁在同一队。
+    if isinstance(raw.get("heart_teams"), dict):
+        state["heart_teams"] = raw["heart_teams"]
+    return state, migrated
 
 
 def save_state(state: dict[str, Any], path: Path = STATUS_PATH) -> None:

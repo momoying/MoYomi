@@ -64,6 +64,14 @@ class HeartTeamAssets(TaskAssets):
         name='confirmed',
     )
 
+    # 在三条集结口号中定位“觉醒”，避免按固定行号选错口号
+    I_AWAKENING_RALLY = ImageAsset(
+        file=RES_DIR / "awakening_rally.png",
+        region=((475, 290), (695, 550)),
+        threshold=0.85,
+        name='awakening_rally',
+    )
+
     # 副本选择入口
     I_DUNGEON = ImageAsset(
         file=RES_DIR / "dungeon.png",
@@ -112,9 +120,9 @@ class HeartTeamAssets(TaskAssets):
         name='challenge',
     )
 
-    # 阵容锁定状态（与协战奖励共用模板；同心队锁图标位于左下角）
+    # 同心队挑战页左下角的阵容锁
     I_FORMATION_LOCKED = ImageAsset(
-        file=CommonUIAssets.I_FORMATION_LOCKED.file,
+        file=RES_DIR / "formation_locked.png",
         region=((15, 625), (75, 710)),
         threshold=0.70,
         name='formation_locked',
@@ -167,7 +175,31 @@ class HeartTeamAssets(TaskAssets):
         name='confirm',
     )
 
-    # 体力预存与组队退出共用最新版确认键。
+    # 弹窗动画中按钮边框有变化，局部复核“确定”文字
+    I_EXIT_CONFIRM_TEXT = ImageAsset(
+        file=RES_DIR / "exit_confirm_text.png",
+        region=((685, 390), (825, 485)),
+        threshold=0.90,
+        name='exit_confirm_text',
+    )
+
+    # 庭院可能被退出集结的弹窗覆盖，此时不可直接进入组队
+    I_EXIT_GATHERING_PROMPT = ImageAsset(
+        file=RES_DIR / "exit_gathering_prompt.png",
+        region=((490, 255), (790, 365)),
+        threshold=0.80,
+        name='exit_gathering_prompt',
+    )
+
+    # 预存确认框的“一键预存？”文字，区分其他同样带确定键的弹窗
+    I_RESERVE_PROMPT = ImageAsset(
+        file=RES_DIR / "reserve_prompt.png",
+        region=((470, 282), (693, 375)),
+        threshold=0.88,
+        name='reserve_prompt',
+    )
+
+    # 体力预存确认键
     I_RESERVE_CONFIRM = ImageAsset(
         file=CommonUIAssets.I_CONFIRM.file,
         region=((600, 350), (900, 520)),
@@ -190,9 +222,8 @@ class HeartTeamAssets(TaskAssets):
         threshold=0.9,
         name='one_click_reserve',
     )
-
-    # 觉醒副本集结按钮
-    C_AWAKENING_RALLY = ClickAsset(area=(398, 309, 884, 376), name='awakening_rally_button')
+    # 蒙层下按钮轮廓仍可匹配，用红色按钮的亮度排除弹窗和过渡帧
+    RESERVE_BUTTON_MIN_RED = 135
 
     # 觉醒副本分类按钮
     C_AWAKENING_CATEGORY = ClickAsset(area=(145, 270, 365, 330), name='awakening_category_button')
@@ -208,8 +239,6 @@ class HeartTeamAssets(TaskAssets):
 
     # 奖励界面右侧安全点击区域
     C_REWARD_BLANK_AREAS_RIGHT = ClickAsset(area=(1190, 350, 1270, 650), name='reward_blank_areas_right')
-
-    AWAKENING_RALLY_BUTTON = C_AWAKENING_RALLY.area
 
     AWAKENING_CATEGORY_BUTTON = C_AWAKENING_CATEGORY.area
 
