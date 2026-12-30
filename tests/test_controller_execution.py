@@ -19,7 +19,6 @@ from controller.constants import (
     HEART_TEAM_BATTLES_COMPLETED_CLEANUP_FAILED,
     HEART_TEAM_TASK,
     MAIL_TASK,
-    MERCHANT_SKIPPED_RESULT,
     MERCHANT_STOP_RESULT,
     MERCHANT_TASK,
     SAME_REGION,
@@ -285,8 +284,33 @@ class ControllerExecutionTests(unittest.TestCase):
         self.screenshots.assert_called_once_with(MAIL_TASK, "exception", attempt=1)
         self.assertIn("task_retried", [event["type"] for event in self.events])
 
-    def test_merchant_fifty_skips_the_other_region_already_in_queue(self):
-        for found_region, skipped_region in ((CROSS_REGION, SAME_REGION), (SAME_REGION, CROSS_REGION)):
+    def test_special_shards_persist_by_region_and_clear_on_new_scan(self):
+        from tasks.Merchant.merchant import MerchantResult, MerchantScan
+        state, _ = state_store.load_state(self.path)
+        role = state["accounts"]["account"]["systems"]["IOS"]
+        role["cross_region_enabled"] = True
+        role["cross_region_task_enabled"][MERCHANT_TASK] = True
+        state_store.save_state(state, self.path)
+        same = MerchantScan(MerchantResult.BLUE_TICKET_90, ({"count": 1, "price": 40},))
+        cross = MerchantScan(MerchantResult.NO_BLUE_TICKET, ({"count": 2, "price": 120},))
+        self.services.task_runners[MERCHANT_TASK] = Mock(side_effect=[
+            same, cross, MerchantScan(MerchantResult.NO_BLUE_TICKET),
+        ])
+        task = TaskWork(MERCHANT_TASK, 1)
+        queue = [WorkItem("account", "IOS", (task,), region=region) for region in (SAME_REGION, CROSS_REGION)]
+        with patch.object(daily_runner, "build_work_queue", return_value=queue):
+            self.assertTrue(daily_runner.run(status_path=self.path, services=self.services, now_provider=lambda: NOW))
+        saved = self.saved_system()
+        self.assertEqual(saved[MERCHANT_TASK]["merchant_result"], "blue_ticket_90")
+        self.assertEqual(saved[MERCHANT_TASK]["special_shards"], list(same.special_shards))
+        self.assertEqual(saved["cross_region_tasks"][MERCHANT_TASK]["special_shards"], list(cross.special_shards))
+        self.assertTrue(self.run_daily([task]))
+        self.assertNotIn("special_shards", self.saved_system()[MERCHANT_TASK])
+        self.assertEqual(self.saved_system()["cross_region_tasks"][MERCHANT_TASK]["special_shards"],
+                         list(cross.special_shards))
+
+    def test_merchant_fifty_still_checks_the_other_region_for_shards(self):
+        for found_region, other_region in ((CROSS_REGION, SAME_REGION), (SAME_REGION, CROSS_REGION)):
             with self.subTest(found_region=found_region):
                 self.reset_state()
                 self.events.clear()
@@ -298,19 +322,116 @@ class ControllerExecutionTests(unittest.TestCase):
                 merchant = Mock(return_value=MERCHANT_STOP_RESULT)
                 self.services.task_runners[MERCHANT_TASK] = merchant
                 queue = [WorkItem("account", "IOS", (TaskWork(MERCHANT_TASK, 1),), region=region)
-                         for region in (found_region, skipped_region)]
+                         for region in (found_region, other_region)]
 
                 with patch.object(daily_runner, "build_work_queue", return_value=queue):
                     self.assertTrue(daily_runner.run(status_path=self.path, services=self.services,
                                                      now_provider=lambda: NOW, event_callback=self.events.append))
 
-                merchant.assert_called_once()
-                [found, skipped] = [item for item in self.events if item["type"] == "task_completed"]
-                self.assertEqual((found["region"], found["result"]), (found_region, MERCHANT_STOP_RESULT))
-                self.assertEqual((skipped["region"], skipped["result"]), (skipped_region, MERCHANT_SKIPPED_RESULT))
-                self.assertTrue(skipped["skipped"])
-                result = state_store.task_record_result(self.saved_system(), MERCHANT_TASK, skipped_region)
-                self.assertEqual(result, MERCHANT_SKIPPED_RESULT)
+                self.assertEqual(merchant.call_count, 2)
+                completed = [item for item in self.events if item["type"] == "task_completed"]
+                self.assertEqual([item["region"] for item in completed], [found_region, other_region])
+                for region in (found_region, other_region):
+                    self.assertEqual(state_store.task_record_result(self.saved_system(), MERCHANT_TASK, region),
+                                     MERCHANT_STOP_RESULT)
+
+    def test_merchant_replans_after_each_paid_refresh_and_persists_each_region(self):
+        state, _ = state_store.load_state(self.path)
+        systems = state["accounts"]["account"]["systems"]
+        role = systems["IOS"]
+        role["cross_region_enabled"] = True
+        role["cross_region_task_enabled"][MERCHANT_TASK] = True
+        systems["Android"] = state_store._empty_system_state()
+        state_store.save_state(state, self.path)
+        scan = merchant.MerchantScan
+        price = merchant.MerchantResult
+        task = TaskWork(MERCHANT_TASK, 1)
+        queue = [WorkItem("account", system, (task,), region)
+                 for system, region in [("IOS", SAME_REGION), ("IOS", CROSS_REGION), ("Android", SAME_REGION)]]
+        # 80 先保留，70 出现后取代它。90 当场刷出 2 张黑碎。
+        # 补刷 80 后变为 60，让原本保留的 70 也能补刷。
+        visits = iter([
+            (price.BLUE_TICKET_80, None),
+            (price.BLUE_TICKET_70, None),
+            (price.BLUE_TICKET_90, scan(price.NO_BLUE_TICKET, ({"count": 2, "price": 90},), "used")),
+            (price.BLUE_TICKET_80, scan(price.BLUE_TICKET_60, refresh_state="used")),
+            (price.BLUE_TICKET_70, scan(price.BLUE_TICKET_50, refresh_state="used")),
+        ])
+
+        def detect(*, should_refresh, before_confirm):
+            ticket, refreshed = next(visits)
+            initial = scan(ticket, refresh_state="available")
+            self.assertEqual(should_refresh(initial), refreshed is not None)
+            if refreshed:
+                self.assertTrue(before_confirm())
+                self.assertFalse(before_confirm())
+                return refreshed
+            return initial
+
+        self.services.task_runners[MERCHANT_TASK] = detect
+        self.services.sign_in = Mock(return_value=True)
+        with patch.object(daily_runner, "build_work_queue", return_value=queue):
+            self.assertTrue(daily_runner.run(status_path=self.path, services=self.services, now_provider=lambda: NOW))
+        self.assertEqual(self.services.sign_in.call_args_list,
+                         [call(item.system, item.region) for item in queue + queue[:2]])
+        saved, _ = state_store.load_state(self.path)
+        plan = daily_runner.merchant_plan(saved, NOW)
+        self.assertEqual(plan.refreshable, ())
+        self.assertEqual(plan.best, {0: (50, ("account", "IOS", CROSS_REGION)),
+                                     2: (90, ("account", "Android", SAME_REGION))})
+        for record in daily_runner.merchant_records(saved, NOW).values():
+            self.assertEqual(record["refresh_state"], "used")
+            self.assertEqual(record["refresh_attempt_date"], NOW.date().isoformat())
+        self.screenshots.assert_not_called()
+
+    def test_merchant_resume_without_due_tasks_and_live_recheck(self):
+        state, _ = state_store.load_state(self.path)
+        role = state["accounts"]["account"]["systems"]["IOS"]
+        role["cross_region_enabled"] = True
+        role["cross_region_task_enabled"][MERCHANT_TASK] = True
+        role[MERCHANT_TASK] = dict(time=NOW.isoformat(), merchant_result="blue_ticket_70", refresh_state="used")
+        cross = state_store.cross_region_task_state(role, MERCHANT_TASK)
+        cross[MERCHANT_TASK] = dict(time=NOW.isoformat(), merchant_result="blue_ticket_90", refresh_state="available")
+        state_store.save_state(state, self.path)
+        self.services.sign_in = Mock(return_value=True)
+
+        def detect(*, should_refresh, before_confirm):
+            # 上次为 90，本次重新进入后发现特惠黑碎，必须保护。
+            live = merchant.MerchantScan(merchant.MerchantResult.BLUE_TICKET_90,
+                                         ({"count": 1, "price": 40},), "available")
+            self.assertFalse(should_refresh(live))
+            return live
+
+        self.services.task_runners[MERCHANT_TASK] = detect
+        for _ in range(2):
+            self.assertTrue(daily_runner.run(status_path=self.path, services=self.services,
+                                             now_provider=lambda: NOW, single_task_name=MERCHANT_TASK))
+        self.services.sign_in.assert_called_once_with("IOS", CROSS_REGION)
+        card = AccountCardView("account", "IOS", self.saved_system(), NOW,
+                               merchant_plan=daily_runner.merchant_plan(state_store.load_state(self.path)[0], NOW))
+        self.assertIn("发现70蓝票（同）", card.important_result_labels())
+        self.assertIn("特惠黑碎（跨）", card.important_result_labels())
+        self.assertNotIn("发现90蓝票（跨）", card.important_result_labels())
+        self.assertIn("90 勾玉", card.task_views[MERCHANT_TASK].tile.tooltip)
+
+    def test_merchant_uncertain_payment_survives_restart_and_never_confirms_twice(self):
+        item = WorkItem("account", "IOS", (TaskWork(MERCHANT_TASK, 1),))
+        live = merchant.MerchantScan(merchant.MerchantResult.NO_BLUE_TICKET, refresh_state="available")
+        checks = []
+
+        def detect(*, should_refresh, before_confirm):
+            checks.append(should_refresh(live))
+            if checks[-1]:
+                self.assertTrue(before_confirm())
+                raise RuntimeError("确认后中断")
+            return live
+
+        self.services.task_runners[MERCHANT_TASK] = detect
+        self.assertFalse(self.run_daily(item.tasks))
+        self.assertIsNone(self.saved_system()[MERCHANT_TASK]["time"])
+        self.assertTrue(self.run_daily(item.tasks))
+        self.assertEqual(checks, [True, False])
+        self.assertEqual(self.saved_system()[MERCHANT_TASK]["refresh_state"], "uncertain")
 
     def test_capture_failure_reports_without_scene_recovery_or_task_retry(self):
         runner = Mock(side_effect=ScreenshotUnavailable("模拟器截图失败"))
@@ -596,7 +717,7 @@ class ControllerExecutionTests(unittest.TestCase):
             if detection_calls == 2:
                 stop.set()
                 device.screenshot()
-            return False, None
+            return merchant.MerchantScan(merchant.MerchantResult.NO_BLUE_TICKET)
 
         def return_to_courtyard():
             self.assertTrue(stop.is_set())
@@ -607,12 +728,12 @@ class ControllerExecutionTests(unittest.TestCase):
             return True
 
         next_task = Mock(return_value=True)
-        self.services.task_runners = {MERCHANT_TASK: merchant.check_merchant, MAIL_TASK: next_task}
+        self.services.task_runners = {MERCHANT_TASK: merchant.check_merchant_shelf, MAIL_TASK: next_task}
         with patch.object(merchant.utils, "connect_to_mumu"), patch.object(
             merchant, "_ensure_store_menu_expanded", return_value=True,
         ), patch.object(merchant, "_wait_and_click", return_value=True), patch.object(
-            merchant, "_open_merchant_page", return_value=merchant.MerchantResult.NO_BLUE_TICKET,
-        ), patch.object(merchant, "_detect_blue_ticket_price", side_effect=detect), patch.object(
+            merchant, "_open_merchant_page", return_value=merchant.RefreshState.AVAILABLE,
+        ), patch.object(merchant, "_detect_shelf", side_effect=detect), patch.object(
             merchant, "_refresh_merchant_shop", return_value=merchant.RefreshState.REFRESHED,
         ), patch.object(merchant, "_return_to_courtyard", side_effect=return_to_courtyard), patch("builtins.print"):
             self.assertFalse(self.run_daily([TaskWork(MERCHANT_TASK, 1), TaskWork(MAIL_TASK, 1)], stop_event=stop))
@@ -866,7 +987,7 @@ class ControllerExecutionTests(unittest.TestCase):
 class TaskResultTests(unittest.TestCase):
     def test_generic_recovery_adapter_respects_remaining_heart_timeout(self):
         common = SimpleNamespace(
-            run=Mock(), check_bounty=Mock(), check_merchant=Mock(),
+            run=Mock(), check_bounty=Mock(), check_merchant_shelf=Mock(),
             check_consignment_house=Mock(), recover_to_courtyard=Mock(),
             select_account=Mock(), exit_to_login=Mock(), sign_in_preferred=Mock(),
         )
@@ -922,7 +1043,7 @@ class TaskResultTests(unittest.TestCase):
 
     def test_only_recorded_coop_completion_allows_reward_handling(self):
         task_module = SimpleNamespace(
-            run=Mock(), check_bounty=Mock(), check_merchant=Mock(),
+            run=Mock(), check_bounty=Mock(), check_merchant_shelf=Mock(),
             check_consignment_house=Mock(), recover_to_courtyard=Mock(),
             select_account=Mock(), exit_to_login=Mock(), sign_in_preferred=Mock(),
         )

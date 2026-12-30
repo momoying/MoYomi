@@ -12,6 +12,8 @@ from typing import Any, Callable, Optional
 
 import requests
 
+from module.merchant_plan import GOODS, rank_shelves
+
 
 ENV_NAME = "SERVERCHAN_SENDKEY"
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -24,7 +26,6 @@ BOUNTY_RESULTS = {
     "sharing_magatama_collaboration": "现世勾协",
     "no_magatama_collaboration": "无勾协",
 }
-MERCHANT_PRICES = (50, 60, 70, 80, 90)
 
 
 class ServerChanError(RuntimeError):
@@ -221,8 +222,6 @@ def build_detection_summary(
         if system_state.get("cross_region_enabled") is True
         and system_state.get("cross_region_task_enabled", {}).get(BOUNTY_TASK, True) is not False
     )
-    if not bounty_targets:
-        return None
 
     bounty_counts = {result: 0 for result in BOUNTY_RESULTS}
     for system_state, region_key in bounty_targets:
@@ -233,45 +232,51 @@ def build_detection_summary(
             return None
         bounty_counts[result] += 1
 
-    merchant_available = now.weekday() in {2, 5}
-    merchant_records = []
-    if merchant_available:
-        for system_state in systems:
-            if _enabled(system_state, MERCHANT_TASK):
-                merchant_records.append(_record(system_state, MERCHANT_TASK))
-            if (system_state.get("cross_region_enabled") is True
-                    and system_state.get("cross_region_task_enabled", {}).get(MERCHANT_TASK) is True):
-                cross_state = system_state.get("cross_region_tasks")
-                merchant_records.append(_record(cross_state, MERCHANT_TASK) if isinstance(cross_state, dict) else {})
-    merchant_results: list[str] = []
+    merchant_records = {}
+    if now.weekday() in {2, 5}:
+        for account, data in state.get("accounts", {}).items():
+            for system, role in data.get("systems", {}).items():
+                if _enabled(role, MERCHANT_TASK):
+                    merchant_records[account, system, "same"] = _record(role, MERCHANT_TASK)
+                if (role.get("cross_region_enabled") is True
+                        and role.get("cross_region_task_enabled", {}).get(MERCHANT_TASK) is True):
+                    merchant_records[account, system, "cross"] = _record(
+                        role.get("cross_region_tasks", {}), MERCHANT_TASK,
+                    )
+    if not bounty_targets and not merchant_records:
+        return None
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    for record in merchant_records:
+    for record in merchant_records.values():
         checked = _parse_time(record.get("time"), now)
-        result = record.get("merchant_result")
-        if checked is None or not day_start <= checked <= now or not isinstance(result, str):
+        if checked is None or not day_start <= checked <= now:
             return None
-        merchant_results.append(result)
+    plan = rank_shelves(merchant_records)
+    if not plan.complete or plan.refreshable:
+        return None
 
-    lines = [
-        "## 悬赏检测",
-        f"统计范围：同区 {sum(region == '同区' for _, region in bounty_targets)} / "
-        f"跨区 {sum(region == '跨区' for _, region in bounty_targets)}，"
-        f"合计 {len(bounty_targets)} 个角色。",
-        "",
-        *(f"- {label}：{bounty_counts[key]}" for key, label in BOUNTY_RESULTS.items()),
-    ]
+    lines = []
+    if bounty_targets:
+        lines.extend([
+            "## 悬赏检测",
+            f"统计范围：同区 {sum(region == '同区' for _, region in bounty_targets)} / "
+            f"跨区 {sum(region == '跨区' for _, region in bounty_targets)}，合计 {len(bounty_targets)} 个角色。",
+            "",
+            *(f"- {label}：{bounty_counts[key]}" for key, label in BOUNTY_RESULTS.items()),
+        ])
     if merchant_records:
-        lines.extend(["", "## 奸商检测"])
-        for price in MERCHANT_PRICES:
-            found = f"blue_ticket_{price}" in merchant_results
-            result = (
-                "有"
-                if found
-                else "未知"
-                if "unknown_price" in merchant_results
-                else "无"
-            )
-            lines.append(f"- {price} 蓝票：{result}")
+        if lines:
+            lines.append("")
+        lines.append("## 奸商检测 · 最低总价")
+        for kind, (price, (_, system, region)) in plan.best.items():
+            zone = "同区" if region == "same" else "跨区"
+            lines.append(f"- {GOODS[kind]}：{price} 勾玉（{system} {zone}）")
+        if not plan.best:
+            lines.append("- 暂无已确认价格")
+        if any(r.get("merchant_result") == "unknown_price" for r in merchant_records.values()):
+            lines.append("- 有蓝票价格未知，请核对")
+        if any(not offer.get("count") or not offer.get("price")
+               for r in merchant_records.values() for offer in r.get("special_shards", ())):
+            lines.append("- 有特惠黑碎数量或价格未知，请核对")
 
     slot_key = slot_start.isoformat(timespec="seconds")
     title = f"阴阳师检测结果 {now:%m-%d %H:%M}"

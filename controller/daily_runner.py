@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -20,6 +22,7 @@ from controller.task_services import (
 )
 from controller.weekly_runner import run_weekly
 from module.diagnostics import capture_error_screenshot
+from module.merchant_plan import GOODS, rank_shelves
 from module.notifications import maybe_send_detection_summary
 from controller.game_recovery import login_item, prepare_login, restart_and_relogin
 
@@ -98,6 +101,31 @@ def run(
         if single_task_name is not None
         else build_work_queue(state, queue_time)
     )
+
+    # 只追加下一座货架。每次完成后重新规划，允许刚被更低价替代的货架再次入队。
+    revisited = set()
+
+    def next_revisit():
+        if single_task_name not in (None, MERCHANT_TASK) or (stop_event and stop_event.is_set()):
+            return None
+        now = now_provider()
+        if now.date() != queue_time.date():
+            return None
+        plan = merchant_plan(state, now)
+        if not plan.complete:
+            return None
+        # 回访实测可能和缓存不同。刚升为最低价的货架若再次被超越，可重新参与。
+        revisited.intersection_update(plan.refreshable)
+        for key in plan.refreshable:
+            if key not in revisited:
+                revisited.add(key)
+                account, system, region = key
+                print(f"奸商补刷 · {account} / {system} / {REGION_STATE_KEYS[region]}")
+                return WorkItem(account, system, (TaskWork(MERCHANT_TASK, 1),), region)
+        return None
+
+    if not work_queue and (revisit := next_revisit()) is not None:
+        work_queue = [revisit]
     _emit_event(
         event_callback,
         "queue_built",
@@ -134,47 +162,16 @@ def run(
 
     previous_account: Optional[str] = None
 
-    for work_item in work_queue:
+    pending = deque(work_queue)
+    while pending:
+        work_item = pending.popleft()
         account_name = work_item.account_name
         system = work_item.system
         region = work_item.region
-        system_state = state["accounts"][account_name]["systems"][system]
         if stop_event is not None and stop_event.is_set():
             print("Daily 中控已安全停止")
             _emit_event(event_callback, "controller_stopped")
             return False
-
-        active_tasks: list[TaskWork] = []
-        for task_work in work_item.tasks:
-            if (
-                task_work.task_name == MERCHANT_TASK
-                and merchant_task_was_globally_skipped(
-                    system_state,
-                    now_provider(),
-                    region=region,
-                )
-            ):
-                detail = MERCHANT_RESULT_DETAILS[MERCHANT_SKIPPED_RESULT]
-                print(f"{account_name} / {system}: {detail}")
-                _emit_event(
-                    event_callback,
-                    "task_completed",
-                    account=account_name,
-                    system=system,
-                    region=region,
-                    task=MERCHANT_TASK,
-                    timestamp=task_record_time(system_state, MERCHANT_TASK, region),
-                    detail=detail,
-                    result=MERCHANT_SKIPPED_RESULT,
-                    skipped=True,
-                )
-                try_detection_notification(now_provider())
-                continue
-            active_tasks.append(task_work)
-
-        if not active_tasks:
-            print(f"\n跳过 {account_name} / {system}：队列内任务均已完成")
-            continue
 
         print(
             f"\n===== {account_name} / {system} / "
@@ -192,7 +189,7 @@ def run(
                       capture_error_screenshot) is None:
             return False
 
-        for task_work in active_tasks:
+        for task_work in work_item.tasks:
             outcome = _execute_task(
                 task_work, work_item, state, status_path, services,
                 now_provider, event_callback, stop_event,
@@ -212,11 +209,56 @@ def run(
                 return False
 
         previous_account = account_name
+        if not pending and (revisit := next_revisit()) is not None:
+            pending.append(revisit)
 
+    if single_task_name in (None, MERCHANT_TASK) and not (stop_event and stop_event.is_set()):
+        plan = merchant_plan(state, now_provider())
+        for kind, (price, (account, system, region)) in plan.best.items():
+            print(f"奸商最低价 · {GOODS[kind]} {price} 勾玉 · {account} / {system} / {REGION_STATE_KEYS[region]}")
     print("\n全部账号与系统的到期任务已处理完成")
     try_detection_notification(now_provider())
     _emit_event(event_callback, "controller_completed", empty=False)
     return True
+
+
+def _merchant_runner(runner, item, state, path, now_provider, stop_event):
+    """以当次实测替换该角色的旧结果后比价，付费确认前持久化防重记录。"""
+    key = item.account_name, item.system, item.region
+    role = state["accounts"][item.account_name]["systems"][item.system]
+    target = cross_region_task_state(role, MERCHANT_TASK) if item.region == CROSS_REGION else role
+    day = now_provider().date()
+
+    def can_pay():
+        now = now_provider()
+        return (
+            now.date() == day and task_is_available(MERCHANT_TASK, now)
+            and not (stop_event is not None and stop_event.is_set())
+            and target[MERCHANT_TASK].get("refresh_attempt_date") != day.isoformat()
+        )
+
+    def should_refresh(scan):
+        records = merchant_records(state, now_provider())
+        if key not in records or not can_pay():
+            return False
+        records[key] = {
+            "merchant_result": scan.value,
+            "special_shards": scan.special_shards,
+            "refresh_state": "available",
+        }
+        return key in rank_shelves(records).refreshable
+
+    def before_confirm():
+        if not can_pay():
+            return False
+        # 中途退出后必须重新看货架，不能沿用付款前的商品或再次付款。
+        target[MERCHANT_TASK] = {
+            "time": None, "merchant_result": None, "refresh_attempt_date": day.isoformat(),
+        }
+        save_state(state, path)
+        return True
+
+    return partial(runner, should_refresh=should_refresh, before_confirm=before_confirm)
 
 
 def _execute_task(
@@ -238,6 +280,8 @@ def _execute_task(
     run_count = task_work.run_count
     label = TASK_LABELS[task_name]
     runner = services.task_runners[task_name]
+    if task_name == MERCHANT_TASK:
+        runner = _merchant_runner(runner, work_item, state, status_path, now_provider, stop_event)
     outcome = TaskResult(completed=False)
     progress_now = now_provider()
     coop_completed_before = 0
@@ -530,6 +574,7 @@ def _save_task_result(
         region=region,
     )
     detail = None
+    merchant_details = {}
     if task_name == BOUNTY_TASK and task_result is not None:
         set_task_record_result(
             system_state,
@@ -540,11 +585,21 @@ def _save_task_result(
         detail = combined_bounty_detail(system_state)
     elif task_name == MERCHANT_TASK and task_result is not None:
         set_task_record_result(system_state, MERCHANT_TASK, task_result, region=region)
+        target = cross_region_task_state(system_state, task_name) if region == CROSS_REGION else system_state
+        if outcome.special_shards:
+            target[MERCHANT_TASK]["special_shards"] = list(outcome.special_shards)
+        else:
+            target[MERCHANT_TASK].pop("special_shards", None)
+        record = target[MERCHANT_TASK]
+        record.pop("refresh_state", None)
+        if outcome.refresh_state in ("used", "available", "uncertain"):
+            record["refresh_state"] = outcome.refresh_state
+            if (outcome.refresh_state == "available"
+                    and record.get("refresh_attempt_date") == datetime.fromisoformat(timestamp).date().isoformat()):
+                record["refresh_state"] = "uncertain"
+                print("[WARN] 今日已尝试刷新但按钮仍亮，保留货架，请手动核对")
+        merchant_details = {"special_shards": outcome.special_shards, "refresh_state": record.get("refresh_state")}
         detail = MERCHANT_RESULT_DETAILS[task_result]
-        if task_result == MERCHANT_STOP_RESULT:
-            skipped_count = mark_remaining_merchant_tasks_skipped(state, now_provider())
-            if skipped_count:
-                print(f"发现50蓝票，已在所有区服合计跳过 {skipped_count} 项奸商检测")
     elif task_name == "liked" and region == CROSS_REGION:
         detail = "同区好友、跨区好友各 1 位已点赞"
     elif task_name == HEART_TEAM_TASK:
@@ -567,6 +622,7 @@ def _save_task_result(
             else task_result
         ),
         warning=outcome.warning,
+        **merchant_details,
     )
 
 

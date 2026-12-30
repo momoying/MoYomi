@@ -41,6 +41,8 @@ class TaskResult:
     frame: Any = field(default=None, repr=False, compare=False)
     failure_kind: Optional[str] = None
     restart_attempted: bool = False
+    special_shards: tuple[dict[str, Optional[int]], ...] = ()
+    refresh_state: Optional[str] = None
 
 
 @dataclass(frozen=True)

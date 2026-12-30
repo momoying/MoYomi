@@ -796,6 +796,7 @@ def _load_template(template_path: str) -> np.ndarray:
 def crop_and_match(top_left, bottom_right, template_path, screenshot_path=None, frame: np.ndarray | None = None):
     """
     在内存截图上做模板匹配。
+    template_path 可传模板路径或已裁剪的 BGR 模板数组。
     默认使用最近一次 take_screenshot() 的缓存帧，不读取 screenshot.png。
 
     兼容旧调用：
@@ -823,7 +824,7 @@ def crop_and_match(top_left, bottom_right, template_path, screenshot_path=None, 
     x2, y2 = bottom_right
     crop = screenshot[y1:y2, x1:x2]
 
-    template = _load_template(template_path)
+    template = template_path if isinstance(template_path, np.ndarray) else _load_template(template_path)
 
     if crop.size == 0:
         return None, None

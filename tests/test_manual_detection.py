@@ -30,6 +30,48 @@ def state_with_accounts(*names: str) -> dict:
 
 
 class ManualDetectionTests(unittest.TestCase):
+    def test_shard_editor_keeps_other_region_and_same_cycle_ticket_correction(self):
+        state = state_with_accounts("甲")
+        role = state["accounts"]["甲"]["systems"]["IOS"]
+        task = controller.MERCHANT_TASK
+        role["cross_region_enabled"] = True
+        role["cross_region_task_enabled"][task] = True
+        dashboard = DailyPageMixin()
+        dashboard.running = False
+        dashboard.task_mode = controller.DAILY_MODE
+        dashboard.page = SimpleNamespace(show_dialog=Mock(), pop_dialog=Mock())
+        dashboard._safe_update = dashboard.refresh_cards = dashboard.append_log = Mock()
+        with tempfile.TemporaryDirectory() as tmp, patch("ui_app.pages.daily.datetime") as clock:
+            clock.now.return_value = NOW
+            path = Path(tmp) / "accounts.json"
+            controller.save_state(state, path)
+            with patch.object(controller, "STATUS_PATH", path):
+                dashboard._show_detection_dialog("甲", "IOS", task)
+                dialog = dashboard.page.show_dialog.call_args.args[0]
+                dialog.content.controls[1].content.controls[-2].on_click(None)
+                editor = dialog.content.controls
+                editor[1].value = "blue_ticket_70"
+                rows = editor[4].content.controls
+                rows[0].controls[0].value = "2"
+                rows[0].controls[1].value = "120"
+                editor[5].on_click(None)
+                rows[1].controls[2].on_click(None)
+                editor[-1].controls[1].on_click(None)
+                dashboard.page.pop_dialog.assert_called_once()
+            saved, _ = controller.load_state(path)
+        role = saved["accounts"]["甲"]["systems"]["IOS"]
+        self.assertEqual(controller.merchant_special_shards(role), ())
+        self.assertEqual(controller.task_record_result(role, task, controller.CROSS_REGION), "blue_ticket_70")
+        self.assertEqual(controller.merchant_special_shards(role, controller.CROSS_REGION),
+                         ({"count": 2, "price": 120},))
+        card = AccountCardView("甲", "IOS", role, NOW)
+        self.assertIn("每张 60 勾玉", card.task_views[task].tile.tooltip)
+        controller.set_manual_detection_result(saved, "甲", "IOS", task, "no_blue_ticket", NOW,
+                                               region=controller.CROSS_REGION)
+        self.assertTrue(controller.merchant_special_shards(role, controller.CROSS_REGION))
+        controller.set_manual_detection_result(saved, "甲", "IOS", task, None, NOW, region=controller.CROSS_REGION)
+        self.assertFalse(controller.merchant_special_shards(role, controller.CROSS_REGION))
+
     def test_bounty_regions_are_independent_and_reset_returns_to_queue(self):
         state = state_with_accounts("角色一")
         role = state["accounts"]["角色一"]["systems"]["IOS"]
@@ -62,73 +104,21 @@ class ManualDetectionTests(unittest.TestCase):
             "sharing_magatama_collaboration",
         )
 
-    def test_merchant_50_skips_others_and_last_50_reset_restores_them(self):
-        state = state_with_accounts("甲", "乙", "丙")
-        roles = {
-            name: account["systems"]["IOS"]
-            for name, account in state["accounts"].items()
-        }
-
-        controller.set_manual_detection_result(
-            state, "甲", "IOS", controller.MERCHANT_TASK, "blue_ticket_50", NOW
-        )
-        self.assertFalse(controller.task_is_due(controller.MERCHANT_TASK, roles["甲"], NOW))
-        for name in ("乙", "丙"):
-            self.assertEqual(
-                controller.task_record_result(roles[name], controller.MERCHANT_TASK),
-                controller.MERCHANT_SKIPPED_RESULT,
-            )
-
-        controller.set_manual_detection_result(
-            state, "乙", "IOS", controller.MERCHANT_TASK, "blue_ticket_50", NOW
-        )
-        controller.set_manual_detection_result(
-            state, "甲", "IOS", controller.MERCHANT_TASK, None, NOW
-        )
-        self.assertEqual(
-            controller.task_record_result(roles["丙"], controller.MERCHANT_TASK),
-            controller.MERCHANT_SKIPPED_RESULT,
-        )
-        controller.set_manual_detection_result(
-            state, "乙", "IOS", controller.MERCHANT_TASK, "blue_ticket_60", NOW
-        )
-        self.assertTrue(controller.task_is_due(controller.MERCHANT_TASK, roles["甲"], NOW))
-        self.assertFalse(controller.task_is_due(controller.MERCHANT_TASK, roles["乙"], NOW))
-        self.assertTrue(controller.task_is_due(controller.MERCHANT_TASK, roles["丙"], NOW))
-        self.assertIsNone(controller.task_record_result(roles["丙"], controller.MERCHANT_TASK))
-        self.assertTrue(
-            controller.task_is_due(
-                controller.MERCHANT_TASK, roles["乙"], NOW + timedelta(days=3)
-            )
-        )
-
-    def test_cross_region_merchant_skip_and_reset_cover_all_regions(self):
-        state = state_with_accounts("甲", "乙", "丙")
+    def test_manual_fifty_does_not_skip_any_other_shelf(self):
+        state = state_with_accounts("甲", "乙")
         task = controller.MERCHANT_TASK
-        cross = controller.CROSS_REGION
-        roles = {name: account["systems"]["IOS"] for name, account in state["accounts"].items()}
-        for role in roles.values():
+        for data in state["accounts"].values():
+            role = data["systems"]["IOS"]
             role["cross_region_enabled"] = True
             role["cross_region_task_enabled"][task] = True
-
-        controller.set_manual_detection_result(state, "丙", "IOS", task, "blue_ticket_70", NOW)
-        controller.set_manual_detection_result(state, "甲", "IOS", task, "blue_ticket_50", NOW, region=cross)
-        for region in controller.VALID_REGIONS:
-            self.assertEqual(controller.task_record_result(roles["乙"], task, region),
-                             controller.MERCHANT_SKIPPED_RESULT)
-        self.assertEqual(controller.task_record_result(roles["丙"], task), "blue_ticket_70")
-
-        controller.set_manual_detection_result(state, "乙", "IOS", task, "blue_ticket_50", NOW)
-        controller.set_manual_detection_result(state, "甲", "IOS", task, None, NOW, region=cross)
-        self.assertFalse(controller.task_is_due(task, roles["丙"], NOW, region=cross))
-        self.assertEqual(controller.task_record_result(roles["甲"], task), controller.MERCHANT_SKIPPED_RESULT)
-
-        controller.set_manual_detection_result(state, "乙", "IOS", task, "blue_ticket_60", NOW)
-        self.assertIsNone(controller.task_record_result(roles["甲"], task))
-        self.assertTrue(controller.task_is_due(task, roles["甲"], NOW))
-        self.assertEqual(controller.task_record_result(roles["丙"], task), "blue_ticket_70")
-        self.assertIsNone(controller.task_record_result(roles["丙"], task, cross))
-        self.assertTrue(controller.task_is_due(task, roles["丙"], NOW, region=cross))
+        controller.set_manual_detection_result(state, "甲", "IOS", task, "blue_ticket_50", NOW,
+                                               region=controller.CROSS_REGION)
+        queue = controller.build_single_task_work_queue(state, NOW, task)
+        self.assertEqual({(item.account_name, item.region) for item in queue},
+                         {("甲", "same"), ("乙", "same"), ("乙", "cross")})
+        self.assertFalse(controller.merchant_plan(state, NOW).complete)
+        controller.set_manual_detection_result(state, "甲", "IOS", task, None, NOW, region="cross")
+        self.assertEqual(len(controller.build_single_task_work_queue(state, NOW, task)), 4)
 
     def test_dialog_choice_persists_and_reload_updates_card(self):
         state = state_with_accounts("角色一")

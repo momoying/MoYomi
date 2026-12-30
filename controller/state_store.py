@@ -119,6 +119,12 @@ def _region_task_value(
     return None
 
 
+def merchant_special_shards(system_state: dict[str, Any], region: str = SAME_REGION) -> tuple:
+    """只读本区最近的黑碎记录，调用方按检测周期判断是否展示。"""
+    record = _region_task_value(system_state, MERCHANT_TASK, region)
+    return tuple(record.get("special_shards", ())) if isinstance(record, dict) else ()
+
+
 def task_record_time(
     system_state: dict[str, Any],
     task_name: str,
@@ -171,6 +177,9 @@ def set_task_record_result(
         if time_field is not None:
             record[time_field] = task_record_time(system_state, task_name)
         record[result_field] = result
+        if task_name == MERCHANT_TASK and result in (None, MERCHANT_SKIPPED_RESULT):
+            record.pop("special_shards", None)
+            record.pop("refresh_state", None)
         system_state[task_name] = record
         system_state.pop(result_field, None)
         return
@@ -358,6 +367,30 @@ def _normalize_system_state(raw: Any) -> dict[str, Any]:
         "time": merchant_time,
         "merchant_result": normalized_merchant_result,
     }
+    # 旧记录不含黑碎。仅保留本次有效检测中的特惠商品，未知数量或价格仍保留。
+    merchant_record = _region_task_value(raw, MERCHANT_TASK, SAME_REGION)
+    if isinstance(merchant_record, dict):
+        # 确认付费前已落盘，异常中断时即便没有完成时间也要保留防重标记。
+        attempted = _normalize_battle_date(merchant_record.get("refresh_attempt_date"))
+        if attempted:
+            state[MERCHANT_TASK]["refresh_attempt_date"] = attempted
+    if merchant_time and normalized_merchant_result != MERCHANT_SKIPPED_RESULT and isinstance(merchant_record, dict):
+        refresh_state = merchant_record.get("refresh_state")
+        if refresh_state in ("available", "used", "uncertain"):
+            state[MERCHANT_TASK]["refresh_state"] = refresh_state
+        offers = merchant_record.get("special_shards")
+        if isinstance(offers, list):
+            shards = []
+            for offer in offers:
+                if not isinstance(offer, dict) or not {"count", "price"} <= offer.keys():
+                    continue
+                count, price = offer["count"], offer["price"]
+                shards.append({
+                    "count": count if type(count) is int and 1 <= count <= 3 else None,
+                    "price": price if type(price) is int and 10 <= price <= 999 else None,
+                })
+            if shards:
+                state[MERCHANT_TASK]["special_shards"] = shards
     raw_heart = raw.get(HEART_TEAM_TASK)
     raw_heart_record = raw_heart if isinstance(raw_heart, dict) else {}
     reserve_warning = raw_heart_record.get("reserve_warning")

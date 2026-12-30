@@ -32,6 +32,17 @@ class GuildKirinAssets(TaskAssets):
         name='guild_entry',
     )
 
+    # 只匹配阴阳寮入口顶部的绳结和纸垂，排除下方随庭院背景变化的文字底色
+    GUILD_ENTRY_ICON_HEIGHT = 20
+
+    # 相邻商店图标只用于确认功能栏已展开，禁止再次点卷轴
+    I_STORE_ENTRY = ImageAsset(
+        file=CommonUIAssets.I_STORE_ENTRY.file,
+        region=((550, 560), (850, 720)),
+        threshold=0.88,
+        name='store_entry',
+    )
+
     # 功能菜单卷轴
     I_MENU_SCROLL = ImageAsset(
         file=RES_DIR / "menu_scroll.png",

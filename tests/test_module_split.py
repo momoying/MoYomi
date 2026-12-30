@@ -113,27 +113,14 @@ class ControllerCompatibilityTests(unittest.TestCase):
         summary = notifications.build_detection_summary(state, now)
 
         self.assertIsNotNone(summary)
-        self.assertIn("- 50 蓝票：未知", summary[2])
+        self.assertIn("蓝票价格未知", summary[2])
 
-    def test_merchant_skip_helpers_live_in_scheduler(self):
-        system_state = state_store._empty_system_state()
-        state = {
-            "accounts": {
-                "account": {
-                    "systems": {"IOS": system_state},
-                }
-            }
-        }
-        now = datetime.now().astimezone()
-        now -= timedelta(days=(now.weekday() - 2) % 7)
-
-        self.assertEqual(
-            scheduler.mark_remaining_merchant_tasks_skipped(state, now),
-            1,
-        )
-        self.assertTrue(
-            scheduler.merchant_task_was_globally_skipped(system_state, now)
-        )
+    def test_legacy_merchant_skip_is_due_again_for_shard_detection(self):
+        role = state_store._empty_system_state()
+        now = datetime(2026, 8, 12, 12).astimezone()
+        state_store.record_task_completion(main.MERCHANT_TASK, role, now)
+        state_store.set_task_record_result(role, main.MERCHANT_TASK, main.MERCHANT_SKIPPED_RESULT)
+        self.assertTrue(scheduler.task_is_due(main.MERCHANT_TASK, role, now))
         self.assertNotIn("task_is_enabled", vars(state_store))
         self.assertNotIn("task_is_due", vars(state_store))
 

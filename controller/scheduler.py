@@ -9,7 +9,8 @@ from typing import Any, Callable, Optional
 
 from controller.constants import *
 from controller.state_store import *
-from controller.state_store import _normalize_timestamp
+from controller.state_store import _normalize_timestamp, _region_task_value
+from module.merchant_plan import MerchantPlan, rank_shelves
 from controller.types import TaskWork, WorkItem
 
 
@@ -332,6 +333,8 @@ def task_is_due(
     if task_name == MERCHANT_TASK:
         if not task_is_available(MERCHANT_TASK, now):
             return False
+        if task_record_result(system_state, MERCHANT_TASK) == MERCHANT_SKIPPED_RESULT:
+            return True
         completed = _parse_timestamp(
             task_record_time(system_state, MERCHANT_TASK),
             now,
@@ -385,41 +388,28 @@ def task_runs_due(
     return 1 if task_is_due(task_name, system_state, now, region=region) else 0
 
 
-def _all_merchant_regions(state: dict[str, Any]):
-    for account_state in state["accounts"].values():
-        for system_state in account_state["systems"].values():
+def merchant_records(state: dict[str, Any], now: datetime) -> dict:
+    """仅纳入当日已启用的货架，保留空位以区分未检查和没有目标商品。"""
+    records = {}
+    if not task_is_available(MERCHANT_TASK, now):
+        return records
+    for account, data in state["accounts"].items():
+        for system, role in data["systems"].items():
             for region in VALID_REGIONS:
-                yield system_state, region
+                enabled = (
+                    cross_region_is_enabled(role) and cross_region_task_is_enabled(role, MERCHANT_TASK)
+                    if region == CROSS_REGION else task_is_enabled(role, MERCHANT_TASK)
+                )
+                if enabled:
+                    record = _region_task_value(role, MERCHANT_TASK, region)
+                    records[account, system, region] = (
+                        {} if task_is_due(MERCHANT_TASK, role, now, region=region) else record or {}
+                    )
+    return records
 
 
-def mark_remaining_merchant_tasks_skipped(state: dict[str, Any], completed_at: datetime) -> int:
-    """发现 50 蓝票后，跳过所有区服本周期仍到期的奸商检测。"""
-    skipped_count = 0
-    for system_state, region in _all_merchant_regions(state):
-        if region == CROSS_REGION:
-            enabled = cross_region_is_enabled(system_state) and cross_region_task_is_enabled(system_state, MERCHANT_TASK)
-        else:
-            enabled = task_is_enabled(system_state, MERCHANT_TASK)
-        if not enabled or not task_is_due(MERCHANT_TASK, system_state, completed_at, region=region):
-            continue
-        record_task_completion(MERCHANT_TASK, system_state, completed_at, region=region)
-        set_task_record_result(system_state, MERCHANT_TASK, MERCHANT_SKIPPED_RESULT, region)
-        skipped_count += 1
-    return skipped_count
-
-
-def merchant_task_was_globally_skipped(
-    system_state: dict[str, Any],
-    now: datetime,
-    *,
-    region: str = SAME_REGION,
-) -> bool:
-    """只在写入跳过标记的同一刷新周期跳过；下个周三/周六会重新到期。"""
-    return (
-        task_record_result(system_state, MERCHANT_TASK, region)
-        == MERCHANT_SKIPPED_RESULT
-        and not task_is_due(MERCHANT_TASK, system_state, now, region=region)
-    )
+def merchant_plan(state: dict[str, Any], now: datetime) -> MerchantPlan:
+    return rank_shelves(merchant_records(state, now))
 
 
 def _clear_detection_result(system_state: dict[str, Any], task_name: str, region: str) -> None:
@@ -441,6 +431,7 @@ def set_manual_detection_result(
     now: datetime,
     *,
     region: str = SAME_REGION,
+    special_shards: Optional[list[dict]] = None,
 ) -> None:
     """人工记录一次检测，或清除记录以便本周期重新检测。"""
     allowed = {
@@ -456,26 +447,30 @@ def set_manual_detection_result(
         raise ValueError("不支持的检测区服")
 
     system_state = state["accounts"][account]["systems"][system]
-    previous_result = task_record_result(system_state, task_name, region)
+    if special_shards is not None:
+        if task_name != MERCHANT_TASK or result is None:
+            raise ValueError("请同时指定本区的蓝票结果")
+        for offer in special_shards:
+            count, price = offer["count"], offer["price"]
+            if count is not None and (type(count) is not int or not 1 <= count <= 3):
+                raise ValueError("黑碎数量应为 1 至 3 张")
+            if price is not None and (type(price) is not int or not 10 <= price <= 999):
+                raise ValueError("黑碎总价应为两位或三位整数")
+    if task_name == MERCHANT_TASK and result is not None:
+        target = cross_region_task_state(system_state, task_name) if region == CROSS_REGION else system_state
+        # 单独改蓝票时保留本期黑碎，不继承上次开放日的商品。
+        record = target.setdefault(task_name, {})
+        # 手工结果参与比价，但不代表用户授权替这张货架补刷。
+        record.pop("refresh_state", None)
+        if special_shards:
+            record["special_shards"] = special_shards
+        elif special_shards is not None or task_is_due(task_name, system_state, now, region=region):
+            record.pop("special_shards", None)
     if result is None:
         _clear_detection_result(system_state, task_name, region)
     else:
         record_task_completion(task_name, system_state, now, region=region)
         set_task_record_result(system_state, task_name, result, region)
-
-    if task_name != MERCHANT_TASK:
-        return
-    if result == MERCHANT_STOP_RESULT:
-        mark_remaining_merchant_tasks_skipped(state, now)
-    elif previous_result == MERCHANT_STOP_RESULT:
-        if not any(
-            task_record_result(item, MERCHANT_TASK, target_region) == MERCHANT_STOP_RESULT
-            and not task_is_due(MERCHANT_TASK, item, now, region=target_region)
-            for item, target_region in _all_merchant_regions(state)
-        ):
-            for item, target_region in _all_merchant_regions(state):
-                if merchant_task_was_globally_skipped(item, now, region=target_region):
-                    _clear_detection_result(item, MERCHANT_TASK, target_region)
 
 
 def _ordered_due_tasks(

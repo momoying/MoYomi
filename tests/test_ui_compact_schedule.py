@@ -161,17 +161,11 @@ class AccountCardResultTests(unittest.TestCase):
         DailyPageMixin._refresh_task_summary(page)
         self.assertEqual(page.important_filter_button.content, "显示全部")
         self.assertEqual(page.important_filter_button.bgcolor, COLORS["active"])
-        self.assertEqual(len(page.important_results_chips.controls), 2)
-        self.assertEqual(
-            [chip.content.value for chip in page.important_results_chips.controls],
-            ["现世勾协", "发现50蓝票（同）"],
-        )
-        self.assertTrue(
-            all(
-                chip.bgcolor == COLORS["warning_bg"]
-                for chip in page.important_results_chips.controls
-            )
-        )
+        bounty, title, ticket = page.important_results_chips.controls
+        self.assertEqual(bounty.content.value, "现世勾协")
+        self.assertEqual(title.value, "最低价")
+        self.assertEqual(ticket.content.value, "蓝票  50 · 同")
+        self.assertTrue(all(chip.bgcolor == COLORS["warning_bg"] for chip in (bounty, ticket)))
 
     def test_merchant_follows_unavailable_visibility_setting(self):
         friday = datetime(2026, 8, 14, 10, 0, tzinfo=TZ)
@@ -270,11 +264,15 @@ class AccountCardResultTests(unittest.TestCase):
         self.assertIsNotNone(view.tile.gradient)
         self.assertTrue(card.control.visible)
         self.assertEqual(card.important_result_labels(), ["发现50蓝票（跨）"])
-        self.assertEqual(page.important_results_chips.controls[0].bgcolor, COLORS["warning_bg"])
+        self.assertEqual(page.important_results_chips.controls[0].value, "当前最低")
+        self.assertEqual(page.important_results_chips.controls[1].bgcolor, COLORS["warning_bg"])
 
         complete(controller.SAME_REGION, "blue_ticket_70")
         self.assertEqual(view.status, "done")
-        self.assertEqual(view.detail.value, "70蓝票（同）\n50蓝票（跨）")
+        self.assertEqual(view.detail.value, "跨  蓝票  50\n同  蓝票  70")
+        title, ticket = page.important_results_chips.controls
+        self.assertEqual(title.value, "最低价")
+        self.assertEqual(ticket.content.value, "蓝票  50 · 跨")
         self.assertEqual(view.detail.max_lines, 2)
         self.assertEqual(view.highlight_style, "merchant_50")
         reloaded = AccountCardView("角色一", "IOS", state, now, single_task_name=task)
@@ -299,7 +297,7 @@ class AccountCardResultTests(unittest.TestCase):
 
         card = AccountCardView("角色一", "IOS", state, now)
         view = card.task_views[task]
-        self.assertEqual(view.detail.value, "无蓝票")
+        self.assertEqual(view.detail.value, "无特惠商品")
         self.assertFalse(view.highlighted)
         self.assertEqual(card.important_result_labels(), [])
 
@@ -307,6 +305,108 @@ class AccountCardResultTests(unittest.TestCase):
         self.assertEqual(view.detail.value, "70蓝票（跨）")
         self.assertEqual(view.highlight_style, "merchant_70")
         self.assertEqual(card.important_result_labels(), ["发现70蓝票（跨）"])
+
+    def test_merchant_shard_lines_collapse_and_keep_full_tooltip(self):
+        now = datetime(2026, 8, 12, 10, 0, tzinfo=TZ)
+        state = state_store._empty_system_state()
+        task = controller.MERCHANT_TASK
+        state["cross_region_enabled"] = True
+        state["cross_region_task_enabled"][task] = True
+        card = AccountCardView("角色一", "IOS", state, now)
+        view = card.task_views[task]
+        same = ({"count": 2, "price": 120}, {"count": 1, "price": 40})
+        card.set_merchant_result(controller.SAME_REGION, "no_blue_ticket", same)
+        self.assertEqual(view.highlight_style, "merchant_shards")
+        self.assertEqual(card.important_result_labels(), ["特惠黑碎（同）"])
+        self.assertIn("每张 60 勾玉", view.tile.tooltip)
+        self.assertIn("待检测", view.tile.tooltip)
+
+        def lines():
+            return [[c.value for c in row.controls] for row in view.tile.content.controls[1:]]
+
+        self.assertEqual(lines(), [["同", "黑碎×1", "40"], ["同", "黑碎×2", "120"]])
+        self.assertNotIn("点击展开", view.tile.tooltip)
+        card.set_merchant_result(controller.CROSS_REGION, "no_blue_ticket", same[::-1])
+        self.assertEqual(lines(), [["双", "黑碎×1", "40"], ["双", "黑碎×2", "120"]])
+        card.set_merchant_result(controller.CROSS_REGION, "blue_ticket_60", same[:1])
+        card.set_merchant_result(controller.SAME_REGION, "blue_ticket_70", same[1:])
+        self.assertEqual(lines(), [["跨", "蓝票", "60"], ["同", "黑碎×1", "40"]])
+        self.assertIn("点击展开全部 4 项", view.tile.tooltip)
+        self.assertEqual(view.tile.content.controls[0].controls[-2].value, "+2")
+        dialogs = []
+        view.tile.on_click(SimpleNamespace(page=SimpleNamespace(show_dialog=dialogs.append)))
+        sections = dialogs[0].content.controls[1:]
+        self.assertEqual([s.content.controls[0].value for s in sections], ["同区", "跨区"])
+        self.assertIn("70 勾玉", sections[0].content.controls[1].value)
+        self.assertIn("120 勾玉", sections[1].content.controls[2].value)
+        self.assertEqual(view.highlight_style, "merchant_60")
+        view.set_status("active", "正在执行")
+        self.assertIs(view.tile.content, view.default_content)
+        self.assertIsNone(view.tile.tooltip)
+        card.set_merchant_result(controller.CROSS_REGION, "no_blue_ticket")
+        card.set_merchant_result(controller.SAME_REGION, "no_blue_ticket")
+        self.assertEqual(card.important_result_labels(), [])
+        self.assertEqual(view.detail.value, "无特惠商品")
+
+    def test_merchant_shards_trigger_important_filter_on_completion(self):
+        now = datetime(2026, 8, 12, 10, 0, tzinfo=TZ)
+        card = AccountCardView("角色一", "IOS", state_store._empty_system_state(), now)
+        page = DailyPageMixin()
+        page.cards = {("角色一", "IOS"): card}
+        page.task_mode = controller.DAILY_MODE
+        page.single_task_mode = False
+        page.show_important_only = True
+        page.hide_unavailable_tasks = SimpleNamespace(value=False)
+        page.summary_text = SimpleNamespace()
+        page.important_summary_text = SimpleNamespace()
+        page.important_results_chips = SimpleNamespace(controls=[])
+        page.important_filter_button = SimpleNamespace()
+        page._apply_task_visibility()
+        self.assertFalse(card.control.visible)
+        page._apply_controller_event({
+            "type": "task_completed", "account": "角色一", "system": "IOS",
+            "task": controller.MERCHANT_TASK, "region": controller.SAME_REGION,
+            "result": "no_blue_ticket", "special_shards": ({"count": 2, "price": 120},),
+        })
+        self.assertTrue(card.control.visible)
+        self.assertEqual([c.value for c in card.task_views[controller.MERCHANT_TASK]
+                          .tile.content.controls[1].controls], ["同", "黑碎×2", "120"])
+        self.assertEqual(page.important_results_chips.controls[1].content.value, "黑碎×2  120 · 同")
+
+    def test_live_summary_ranks_all_shelves_with_one_winner_per_category(self):
+        now = datetime(2026, 8, 12, 10, 0, tzinfo=TZ)
+        task = controller.MERCHANT_TASK
+        page = DailyPageMixin()
+        page.task_mode = controller.DAILY_MODE
+        page.single_task_mode = page.show_important_only = False
+        page.hide_unavailable_tasks = SimpleNamespace(value=False)
+        page.summary_text = ft.Text()
+        page.important_summary_text = ft.Text()
+        page.important_results_chips = ft.Row()
+        page.important_filter_button = ft.Button()
+        page.cards = {}
+        for account in ("甲", "乙"):
+            role = state_store._empty_system_state()
+            role["task_enabled"][task] = account == "甲"
+            role["cross_region_enabled"] = account == "乙"
+            role["cross_region_task_enabled"][task] = True
+            page.cards[account, "IOS"] = AccountCardView(account, "IOS", role, now)
+
+        def complete(account, price, shards, state):
+            page._apply_controller_event(dict(
+                type="task_completed", task=task, account=account, system="IOS",
+                region="same" if account == "甲" else "cross", refresh_state=state,
+                result=f"blue_ticket_{price}", special_shards=[dict(count=q, price=p) for q, p in shards],
+            ))
+            return [chip.content.value for chip in page.important_results_chips.controls[1:]]
+
+        complete("甲", 90, [], "available")
+        self.assertEqual(complete("乙", 90, [(1, 40)], "used"), ["蓝票  90 · 跨", "黑碎×1  40 · 跨"])
+        self.assertEqual(page.important_results_chips.controls[0].value, "当前最低")
+        self.assertIn("乙 · IOS · 跨区", page.important_results_chips.controls[1].tooltip)
+        self.assertEqual(complete("甲", 70, [(1, 50), (2, 80), (3, 110)], "used"),
+                         ["蓝票  70 · 同", "黑碎×1  40 · 跨", "黑碎×2  80 · 同", "黑碎×3  110 · 同"])
+        self.assertEqual(page.important_results_chips.controls[0].value, "最低价")
 
 
 class OneShotAlarmTests(unittest.TestCase):

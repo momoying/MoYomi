@@ -10,9 +10,10 @@ import flet as ft
 
 import main as controller
 from ui_app.constants import *
+from ui_app import merchant_view
 
 
-MERCHANT_REGION_SUFFIX = {controller.SAME_REGION: "同", controller.CROSS_REGION: "跨"}
+MERCHANT_REGION_SUFFIX = merchant_view.REGION_SUFFIX
 
 
 def build_log_view(*, spacing: int = 5) -> ft.ListView:
@@ -58,6 +59,7 @@ class AccountCardView:
         single_task_name: Optional[str] = None,
         on_detection_open: Optional[Callable[[str, str, str], None]] = None,
         cross_region_weekly_record: Optional[dict[str, Any]] = None,
+        merchant_plan: Optional[controller.MerchantPlan] = None,
     ) -> None:
         self.account = account
         self.system = system
@@ -66,7 +68,12 @@ class AccountCardView:
         self.status_text = ft.Text(size=11, color=COLORS["muted"])
         self.task_views: dict[str, TaskStatusView] = {}
         self.merchant_regions: tuple[str, ...] = ()
+        self.merchant_records = {}
+        self.merchant_tooltip = None
+        self.merchant_filtered = False
+        self.merchant_total = 0
         self.merchant_results: dict[str, str | None] = {}
+        self.merchant_shards: dict[str, tuple] = {}
         self.weekly_results: dict[str, str | None] = {}
 
         task_order = (
@@ -116,6 +123,24 @@ class AccountCardView:
                     for region in regions
                     if not controller.task_is_due(task_name, system_state, now, region=region)
                 }
+                self.merchant_shards = {
+                    region: controller.merchant_special_shards(system_state, region)
+                    for region in self.merchant_results
+                }
+                for region in regions:
+                    target = system_state if region == controller.SAME_REGION else system_state.get("cross_region_tasks", {})
+                    self.merchant_records[region] = (
+                        dict(target.get(task_name, {})) if region in self.merchant_results else {}
+                    )
+                if merchant_plan and merchant_plan.complete:
+                    if merchant_plan.refreshable:
+                        for region in regions:
+                            if (account, system, region) in merchant_plan.refreshable:
+                                due_count += 1
+                                self.merchant_results.pop(region, None)
+                                self.merchant_shards.pop(region, None)
+                    else:
+                        self._show_best_merchant_offers(merchant_plan)
             elif task_name == controller.HEART_TEAM_TASK:
                 if controller.heart_team_role(system_state) == "member":
                     completed_warning = system_state[task_name].get("reserve_warning")
@@ -233,7 +258,7 @@ class AccountCardView:
         )
         self.refresh_overall()
 
-    def important_result_labels(self) -> list[str]:
+    def important_result_labels(self, *, include_merchant=True) -> list[str]:
         """返回当前可见、值得用户关注的悬赏与奸商结果。"""
         if self.task_mode != controller.DAILY_MODE:
             return []
@@ -242,8 +267,12 @@ class AccountCardView:
         if bounty is not None and bounty.control.visible and bounty.status == "done" and bounty.highlighted:
             labels.append(str(bounty.detail.value))
         merchant = self.task_views.get(controller.MERCHANT_TASK)
-        if merchant is not None and merchant.control.visible:
+        if include_merchant and merchant is not None and merchant.control.visible:
             labels.extend(self._merchant_result_labels(important_only=True))
+            found = [r for r in self.merchant_regions if self.merchant_shards.get(r)]
+            if found:
+                suffix = "双" if len(found) == 2 else MERCHANT_REGION_SUFFIX[found[0]]
+                labels.append(f"特惠黑碎（{suffix}）")
         return labels
 
     def _merchant_result_labels(self, *, important_only: bool = False) -> list[str]:
@@ -263,22 +292,78 @@ class AccountCardView:
             labels.append(f"{detail}（{suffix}）")
         return labels
 
+    def _show_best_merchant_offers(self, plan) -> None:
+        """卡片只推荐各档最低价，悬停和手动编辑仍可核实原货架。"""
+        self.merchant_total = len(merchant_view.product_rows(
+            self.merchant_regions, self.merchant_results, self.merchant_shards,
+        ))
+        self.merchant_tooltip = merchant_view.merchant_tooltip(
+            self.merchant_regions, self.merchant_results, self.merchant_shards,
+        )
+        for region, ticket in self.merchant_results.items():
+            key = (self.account, self.system, region)
+            best = {kind: price for kind, (price, owner) in plan.best.items() if owner == key}
+            if ticket in MERCHANT_HIGHLIGHT_STYLES and 0 not in best:
+                self.merchant_results[region] = "no_blue_ticket"
+                self.merchant_filtered = True
+            offers = self.merchant_shards[region]
+            shown = []
+            for offer in offers:
+                count, price = offer["count"], offer["price"]
+                if not count or not price or (best.get(count) == price and offer not in shown):
+                    shown.append(offer)
+            self.merchant_shards[region] = tuple(shown)
+            self.merchant_filtered |= len(offers) != len(shown)
+
     def _refresh_merchant_result(self) -> None:
         task_view = self.task_views[controller.MERCHANT_TASK]
         pending = [region for region in self.merchant_regions if region not in self.merchant_results]
-        labels = [label.removeprefix("发现") for label in self._merchant_result_labels(important_only=True)]
-        if not labels:
-            labels = self._merchant_result_labels()
-            labels.extend(f"待检测（{MERCHANT_REGION_SUFFIX[region]}）" for region in pending)
-        task_view.set_status("pending" if pending else "done", "\n".join(labels) or "无蓝票")
-        # 同一卡片有两个价格时，按较低价格高亮。
+        status = "pending" if pending else "done"
         style = next((style for result, style in MERCHANT_HIGHLIGHT_STYLES.items()
                       if result in self.merchant_results.values()), None)
-        task_view.set_highlight(style is not None, style or "default")
+        tooltip = merchant_view.merchant_tooltip(self.merchant_regions, self.merchant_results, self.merchant_shards)
+        rows = merchant_view.product_rows(self.merchant_regions, self.merchant_results, self.merchant_shards)
+        total = self.merchant_total or len(rows)
+        extra = total - min(2, len(rows)) if total > 2 else 0
+        if any(self.merchant_shards.values()) or len(rows) > 1 or (rows and extra):
+            task_view.set_status(status, "\n".join("  ".join(row) for row in rows))
+            task_view.set_highlight(True, style or "merchant_shards")
+            heading = [task_view.icon, task_view.title]
+            if extra:
+                heading.extend([
+                    ft.Container(expand=True),
+                    ft.Text(f"+{extra}", size=11, color="#FFFFFF", weight=ft.FontWeight.BOLD),
+                    ft.Icon(ft.Icons.EXPAND_MORE_ROUNDED, size=13, color="#FFFFFF"),
+                ])
+            task_view.tile.padding = ft.Padding.symmetric(horizontal=8, vertical=3 if len(rows) > 1 else 9)
+            task_view.tile.content = ft.Column([
+                ft.Row(heading, height=16, spacing=2),
+                *(merchant_view.product_line(*row) for row in rows[:2]),
+            ], spacing=0, tight=True)
+        else:
+            labels = [label.removeprefix("发现") for label in self._merchant_result_labels(important_only=True)]
+            if not labels:
+                labels = self._merchant_result_labels()
+                labels.extend(f"待检测（{MERCHANT_REGION_SUFFIX[region]}）" for region in pending)
+            empty = "未入选最低价" if self.merchant_filtered else "无特惠商品"
+            task_view.set_status(status, "\n".join(labels) or empty)
+            task_view.set_highlight(style is not None, style or "default")
+        task_view.tile.tooltip = self.merchant_tooltip or tooltip
+        if rows or self.merchant_filtered:
+            task_view.tile.on_click = lambda event: merchant_view.show_details(event.page, self)
+            if extra:
+                task_view.tile.tooltip = f"点击展开全部 {total} 项\n\n{task_view.tile.tooltip}"
 
-    def set_merchant_result(self, region: str, result: str | None) -> None:
+    def set_merchant_result(self, region: str, result: str | None, special_shards=(), refresh_state=None) -> None:
         if region in self.merchant_regions:
+            self.merchant_tooltip = None
+            self.merchant_filtered = False
+            self.merchant_total = 0
+            self.merchant_records[region] = dict(
+                merchant_result=result, special_shards=special_shards, refresh_state=refresh_state,
+            )
             self.merchant_results[region] = result
+            self.merchant_shards[region] = tuple(special_shards)
             self._refresh_merchant_result()
 
     def _refresh_weekly_result(self) -> None:
@@ -383,6 +468,8 @@ class TaskStatusView:
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
         )
+        self.default_content = self.tile.content
+        self.default_padding = self.tile.padding
         self.control = (
             ft.GestureDetector(
                 content=self.tile,
@@ -396,6 +483,11 @@ class TaskStatusView:
 
     def set_status(self, status: str, detail: str) -> None:
         self.status = status
+        if self.task_name == controller.MERCHANT_TASK:
+            self.tile.content = self.default_content
+            self.tile.padding = self.default_padding
+            self.tile.tooltip = None
+            self.tile.on_click = None
         styles = {
             "done": (ft.Icons.CHECK_CIRCLE_ROUNDED, COLORS["done"], COLORS["done_bg"]),
             "active": (ft.Icons.SYNC_ROUNDED, COLORS["active"], COLORS["active_bg"]),

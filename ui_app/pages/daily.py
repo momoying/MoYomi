@@ -12,6 +12,7 @@ import flet as ft
 
 import main as controller
 
+from ui_app import merchant_view
 from ui_app.components import *
 from ui_app.constants import *
 from ui_app.settings_store import *
@@ -214,6 +215,7 @@ class DailyPageMixin:
         self.cards_grid.controls.clear()
         if self.single_task_mode and self.single_task_name is None:
             active_accounts = {}
+        merchant_plan = controller.merchant_plan(daily_state, now) if self.task_mode == controller.DAILY_MODE else None
         for account, account_state in active_accounts.items():
             for system, daily_system in account_state["systems"].items():
                 system_state = state["accounts"][account]["systems"][system]
@@ -231,6 +233,7 @@ class DailyPageMixin:
                     ),
                     on_detection_open=self._show_detection_dialog,
                     cross_region_weekly_record=cross_weekly_record,
+                    merchant_plan=merchant_plan,
                 )
                 self.cards[(account, system)] = card
                 self.cards_grid.controls.append(card.control)
@@ -276,6 +279,21 @@ class DailyPageMixin:
         def choose(region: str, result: str | None) -> None:
             if self._set_manual_detection_result(account, system, task_name, region, result):
                 self.page.pop_dialog()
+
+        def edit_shards(region, current):
+            def save(ticket, offers):
+                if self._set_manual_detection_result(
+                    account, system, task_name, region, ticket, special_shards=offers,
+                ):
+                    self.page.pop_dialog()
+
+            def cancel():
+                dialog.content = body
+                self._safe_update()
+
+            offers = controller.merchant_special_shards(system_state, region) if current else ()
+            dialog.content = merchant_view.offer_editor(region, current, offers, save, cancel)
+            self._safe_update()
 
         def option(
             label: str,
@@ -351,6 +369,9 @@ class DailyPageMixin:
                         option(controller.MERCHANT_RESULT_DETAILS[result], region, result, current,
                                accent, selected_bg, 212)
                         for result in ("no_blue_ticket", "unknown_price")
+                    ),
+                    ft.TextButton(
+                        content="编辑特惠黑碎", on_click=lambda _, r=region, value=current: edit_shards(r, value),
                     ),
                 ]
             else:
@@ -434,6 +455,8 @@ class DailyPageMixin:
         task_name: str,
         region: str,
         result: str | None,
+        *,
+        special_shards: list[dict] | None = None,
     ) -> bool:
         if self.running or self.task_mode != controller.DAILY_MODE:
             self.append_log("WARN", "运行期间不能修改检测状态")
@@ -454,7 +477,7 @@ class DailyPageMixin:
             ):
                 raise ValueError("奸商检测今日未开放")
             controller.set_manual_detection_result(
-                state, account, system, task_name, result, now, region=region
+                state, account, system, task_name, result, now, region=region, special_shards=special_shards,
             )
             controller.save_state(state, controller.STATUS_PATH)
         except (OSError, KeyError, ValueError) as exc:
@@ -467,6 +490,8 @@ class DailyPageMixin:
             if task_name == controller.BOUNTY_TASK
             else controller.MERCHANT_RESULT_DETAILS.get(result)
         ) or "恢复待检测"
+        if special_shards is not None:
+            label += "，" + ("，".join(merchant_view.offer_detail(offer) for offer in special_shards) or "无特惠黑碎")
         region_label = controller.REGION_LABELS[region]
         self.append_log(
             "INFO",
@@ -502,13 +527,17 @@ class DailyPageMixin:
         important_results = Counter(
             label
             for card in self.cards.values()
-            for label in card.important_result_labels()
+            for label in card.important_result_labels(include_merchant=False)
         )
-        if important_results:
+        heading, offers = merchant_view.best_summary(self.cards)
+        if important_results or offers:
             rendered = " · ".join(
                 f"{label} ×{count}" if count > 1 else label
                 for label, count in important_results.items()
             )
+            if offers:
+                prices = " · ".join(row[0] for row in offers)
+                rendered = " · ".join(filter(None, (rendered, f"{heading}  {prices}")))
             self.important_summary_text.value = f"重要结果：{rendered}"
             self.important_summary_text.color = COLORS["warning"]
             self.important_summary_text.visible = not hasattr(
@@ -517,7 +546,7 @@ class DailyPageMixin:
             if hasattr(self, "important_results_chips"):
                 warning_labels = {
                     label for label in important_results
-                    if label.startswith(("现世勾", controller.MERCHANT_RESULT_DETAILS[controller.MERCHANT_STOP_RESULT]))
+                    if label.startswith("现世勾")
                 }
                 self.important_results_chips.controls = [
                     ft.Container(
@@ -547,6 +576,24 @@ class DailyPageMixin:
                     )
                     for label, count in important_results.items()
                 ]
+                if offers:
+                    self.important_results_chips.controls.append(
+                        ft.Text(heading, size=12, color=COLORS["muted"], weight=ft.FontWeight.W_600)
+                    )
+                for label, tip, owner, kind, price in offers:
+                    if kind:
+                        color, bg = "#DBC2FF", "#352946"
+                    elif price == 50:
+                        color, bg = COLORS["warning"], COLORS["warning_bg"]
+                    else:
+                        color, bg = "#A5DCFF", "#19354F"
+                    self.important_results_chips.controls.append(ft.Container(
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                        border_radius=8, bgcolor=bg, border=ft.Border.all(1, "#55" + color[-6:]),
+                        content=ft.Text(label, size=12, color=color, weight=ft.FontWeight.W_600),
+                        tooltip=tip,
+                        on_click=lambda event, card=owner: merchant_view.show_details(event.page, card),
+                    ))
         else:
             merchant_open = controller.task_is_available(
                 controller.MERCHANT_TASK,
@@ -562,7 +609,7 @@ class DailyPageMixin:
         button = self.important_filter_button
         button.content = "显示全部" if active else "只看有结果"
         button.icon = ft.Icons.FILTER_ALT_OFF_ROUNDED if active else ft.Icons.FILTER_ALT_ROUNDED
-        button.tooltip = "显示全部角色" if active else "只显示发现勾协或蓝票的角色"
+        button.tooltip = "显示全部角色" if active else "只显示发现勾协、蓝票或特惠黑碎的角色"
         button.color = "#07111F" if active else COLORS["active"]
         button.bgcolor = COLORS["active"] if active else "transparent"
 
@@ -1077,7 +1124,10 @@ class DailyPageMixin:
         elif event_type == "task_completed" and card is not None:
             task_name = event["task"]
             if task_name == controller.MERCHANT_TASK:
-                card.set_merchant_result(event.get("region", controller.SAME_REGION), event.get("result"))
+                card.set_merchant_result(
+                    event.get("region", controller.SAME_REGION), event.get("result"), event.get("special_shards", ()),
+                    event.get("refresh_state"),
+                )
             elif task_name == controller.CONSIGNMENT_HOUSE_TASK:
                 card.set_weekly_result(event.get("region", controller.SAME_REGION), event["result"])
             else:

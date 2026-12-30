@@ -80,6 +80,36 @@ class MerchantAssets(TaskAssets):
         name='blue_ticket_special',
     )
 
+    # 御行达摩碎片的脸部，避开右上角特惠标和右下角数量
+    I_SHARD_FACE = ImageAsset(
+        file=RES_DIR / "shard_face.png", region=I_BLUE_TICKET.region,
+        threshold=0.90, name="shard_face",
+    )
+    # 同一货格的红色特惠角标
+    I_SHARD_SPECIAL = ImageAsset(
+        file=RES_DIR / "shard_special.png", threshold=0.90, name="shard_special",
+    )
+    # 单张黑碎右下角没有数字，必须命中空白底图
+    I_SHARD_COUNT_1 = ImageAsset(
+        file=RES_DIR / "shard_count_1.png", threshold=0.90, name="shard_count_1",
+    )
+    # 双张黑碎图标右下角的白色数字
+    I_SHARD_COUNT_2 = ImageAsset(
+        file=RES_DIR / "shard_count_2.png", threshold=0.90, name="shard_count_2",
+    )
+    # 特惠黑碎 40 勾玉的数字，识别失败时兜底
+    I_SHARD_PRICE_40 = ImageAsset(
+        file=RES_DIR / "shard_price_40.png", threshold=0.94, name="shard_price_40",
+    )
+
+    # 均相对脸部匹配框左上角；不读取商品上方的剩余购买次数
+    SHARD_SPECIAL_OFFSET = (68, -9, 130, 34)
+    SHARD_COUNT_OFFSET = (60, 47, 86, 77)
+    SHARD_DIGIT_OFFSET = (62, 49, 84, 75)
+    SHARD_PRICE_OFFSET = (48, 119, 92, 152)
+    SHARD_COUNT_TEMPLATES = {1: I_SHARD_COUNT_1, 2: I_SHARD_COUNT_2}
+    SHARD_OCR_CONFIDENCE = 0.90
+
     # 刷新按钮
     I_REFRESH = ImageAsset(
         file=RES_DIR / "refresh.png",
@@ -163,9 +193,16 @@ class MerchantAssets(TaskAssets):
 
     POPULAR_FALLBACK_THRESHOLD = 0.78
 
-    REFRESH_RED_VALUE_THRESHOLD = 145.0
-
-    REFRESH_RED_MIN_PIXELS = 100
+    # 刷新键中间的箭头会变化，只比对上、下边框。价格条相对按钮左上角定位。
+    REFRESH_TOP_HEIGHT = 11
+    REFRESH_BOTTOM_HEIGHT = 9
+    REFRESH_PRICE_OFFSET = (-1, 68, 71, 89)
+    # 按钮、价格条红通道第 90 百分位，实测可用约 250/172，已用约 150/102。
+    REFRESH_BRIGHT_MIN = (220, 145)
+    REFRESH_DIM_MAX = (175, 122)
+    REFRESH_DIM_MIN = (125, 80)
+    # 庭院键亮度用于排除弹窗遮罩、进场和退场渐变。
+    COURTYARD_BRIGHT_MIN = 220
 
     _TEMPLATE_CACHE: dict[str, object] = {}
 

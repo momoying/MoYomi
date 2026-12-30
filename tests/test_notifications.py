@@ -55,7 +55,7 @@ class NotificationTests(unittest.TestCase):
         for text in ("同区 6 / 跨区 6，合计 12", "普通勾协：1", "现世勾协：1", "无勾协：10"):
             self.assertIn(text, body)
 
-    def test_merchant_summary_includes_cross_region_fifty_after_global_skip(self):
+    def test_merchant_summary_waits_for_all_regions_and_revisits(self):
         now = NOW + timedelta(days=1)
         role = state_store._empty_system_state()
         role["cross_region_enabled"] = True
@@ -67,7 +67,16 @@ class NotificationTests(unittest.TestCase):
         scheduler.set_manual_detection_result(state, "0", "IOS", MERCHANT_TASK, MERCHANT_STOP_RESULT,
                                               now, region=CROSS_REGION)
 
-        self.assertIn("- 50 蓝票：有", notify.build_detection_summary(state, now)[2])
+        self.assertIsNone(notify.build_detection_summary(state, now))
+        scheduler.set_manual_detection_result(state, "0", "IOS", MERCHANT_TASK, "blue_ticket_70", now)
+        role[MERCHANT_TASK]["refresh_state"] = "available"
+        self.assertIsNone(notify.build_detection_summary(state, now))
+        role[MERCHANT_TASK]["refresh_state"] = "used"
+        role[MERCHANT_TASK]["special_shards"] = [{"count": 2, "price": 90}]
+        text = notify.build_detection_summary(state, now)[2]
+        self.assertIn("蓝票：50 勾玉（IOS 跨区）", text)
+        self.assertIn("黑碎2张：90 勾玉（IOS 同区）", text)
+        self.assertNotIn("70 勾玉", text)
 
     def test_nine_completed_roles_do_not_produce_an_incomplete_summary(self):
         for account in self.state["accounts"].values():

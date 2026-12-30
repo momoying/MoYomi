@@ -1,4 +1,4 @@
-"""阴阳师奸商检测：记录蓝票价格；仅无蓝票时刷新，重点寻找最低价 50。"""
+"""奸商检测：同帧识别蓝票和特惠御行达摩碎片，按整座货架比价刷新。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import random
 import re
 import sys
 import time
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Tuple
@@ -39,8 +40,6 @@ PRICE_SEARCH_OFFSET = ASSETS.PRICE_SEARCH_OFFSET
 PRICE_DIGIT_LEFT = ASSETS.PRICE_DIGIT_LEFT
 PRICE_MATCH_THRESHOLD = ASSETS.PRICE_MATCH_THRESHOLD
 POPULAR_FALLBACK_THRESHOLD = ASSETS.POPULAR_FALLBACK_THRESHOLD
-REFRESH_RED_VALUE_THRESHOLD = ASSETS.REFRESH_RED_VALUE_THRESHOLD
-REFRESH_RED_MIN_PIXELS = ASSETS.REFRESH_RED_MIN_PIXELS
 _TEMPLATE_CACHE = ASSETS._TEMPLATE_CACHE
 
 LOGGER = TaskLogger("奸商检测")
@@ -50,18 +49,7 @@ print = LOGGER.legacy_print
 
 SCREENSHOT_INTERVAL = 0.5
 utils.config["screenshot_speed"] = SCREENSHOT_INTERVAL
-REFRESH_STATE_MAX_FRAMES = 6
 REFRESH_STATE_STABLE_FRAMES = 2
-
-
-
-
-
-
-# 50/60/80/90 模板左侧带有价格共有的勾玉图标，70 模板已经只保留数字；
-# 图片兜底时仍统一只比较数字，避免公共图标影响价格分数。
-# 刷新按钮可用时箭头是亮红色，使用后整个按钮会明显变暗。
-# 两张实测样本的红色像素亮度中位数约为 184/111，取中间值留出余量。
 
 MENU_WAIT_SECONDS = 15.0
 ENTRY_WAIT_SECONDS = 15.0
@@ -84,6 +72,19 @@ class MerchantResult(str, Enum):
     NO_BLUE_TICKET = "no_blue_ticket"
     UNKNOWN_PRICE = "unknown_price"
     ERROR = "error"
+
+
+@dataclass(frozen=True)
+class MerchantScan:
+    ticket: MerchantResult
+    special_shards: tuple[dict[str, Optional[int]], ...] = ()
+    refresh_state: Optional[str] = None
+    incomplete_ticket: bool = False
+
+    @property
+    def value(self) -> str:
+        """沿用蓝票结果码，特惠黑碎与刷新状态单独传回。"""
+        return self.ticket.value
 
 
 class RefreshState(str, Enum):
@@ -137,54 +138,53 @@ def _match(frame, name: str) -> Tuple[Optional[float], Optional[Rect]]:
 def _match_refresh_state(
     frame,
 ) -> Tuple[RefreshState, Optional[Rect], Optional[float], Optional[float]]:
-    """先用模板定位按钮，再按红色箭头亮度区分可刷新/已刷新。"""
-    name = "refresh"
-    top_left, bottom_right = REGIONS[name]
-    score, rect = DEVICE.match(
-        top_left,
-        bottom_right,
-        TEMPLATES[name],
-        frame=frame,
+    """避开变化的箭头，校验双边框、页面亮度和价格条。分歧时只复查。"""
+    template = _load_cv_template(TEMPLATES["refresh"])
+    height, width = template.shape[:2]
+    top_left, bottom_right = REGIONS["refresh"]
+    score, anchor = DEVICE.match(
+        top_left, bottom_right, template[:ASSETS.REFRESH_TOP_HEIGHT], frame=frame,
     )
-    if score is None or rect is None or score < MATCH_THRESHOLDS[name]:
+    threshold = MATCH_THRESHOLDS["refresh"]
+    if anchor is None or score is None or score < threshold:
         return RefreshState.ERROR, None, score, None
-
-    LOGGER.match(
-        "刷新状态",
-        name,
-        score,
-        MATCH_THRESHOLDS[name],
-        rect,
-        search_region=(top_left[0], top_left[1], bottom_right[0], bottom_right[1]),
-    )
-
-    left, top, right, bottom = rect
-    button = frame[top:bottom, left:right]
-    if button.size == 0:
+    x, y = anchor[:2]
+    rect = (x, y, x + width, y + height)
+    button = frame[y:y + height, x:x + width]
+    if button.shape != template.shape:
         return RefreshState.ERROR, None, score, None
-    hsv = cv2.cvtColor(button, cv2.COLOR_BGR2HSV)
-    hue, saturation, value = cv2.split(hsv)
-    red_mask = (
-        ((hue <= 12) | (hue >= 170))
-        & (saturation >= 45)
-        & (value >= 60)
-    )
-    if int(np.count_nonzero(red_mask)) < REFRESH_RED_MIN_PIXELS:
-        print("[WARN] 刷新按钮内红色像素不足，无法判断按钮状态")
+    n = ASSETS.REFRESH_BOTTOM_HEIGHT
+    bottom_score = cv2.matchTemplate(button[-n:], template[-n:], cv2.TM_CCOEFF_NORMED)[0, 0]
+    score = min(score, float(bottom_score))
+    if score < threshold:
         return RefreshState.ERROR, None, score, None
-
-    red_value = float(np.median(value[red_mask]))
-    state = (
-        RefreshState.AVAILABLE
-        if red_value >= REFRESH_RED_VALUE_THRESHOLD
-        else RefreshState.USED
-    )
-    return state, rect, score, red_value
+    _, back = _match(frame, "courtyard_back")
+    if back is None:
+        return RefreshState.ERROR, None, score, None
+    left, top, right, bottom = back
+    if np.percentile(frame[top:bottom, left:right, 2], 90) < ASSETS.COURTYARD_BRIGHT_MIN:
+        return RefreshState.ERROR, None, score, None
+    price = _offset_region(frame, rect, ASSETS.REFRESH_PRICE_OFFSET)
+    if not price.size:
+        return RefreshState.ERROR, None, score, None
+    levels = tuple(float(np.percentile(area[:, :, 2], 90)) for area in (button, price))
+    if all(value >= low for value, low in zip(levels, ASSETS.REFRESH_BRIGHT_MIN)):
+        state = RefreshState.AVAILABLE
+    elif all(low <= value <= high for value, low, high in zip(
+        levels, ASSETS.REFRESH_DIM_MIN, ASSETS.REFRESH_DIM_MAX,
+    )):
+        state = RefreshState.USED
+    else:
+        return RefreshState.ERROR, None, score, levels[0]
+    LOGGER.match("刷新状态", "refresh", score, threshold, rect,
+                 search_region=(*top_left, *bottom_right))
+    return state, rect, score, levels[0]
 
 
 def _wait_for_refresh_state(
     label: str,
     timeout: float,
+    *, expected: Optional[RefreshState] = None,
 ) -> Tuple[RefreshState, Optional[Rect]]:
     deadline = time.monotonic() + timeout
     best_score: Optional[float] = None
@@ -193,7 +193,7 @@ def _wait_for_refresh_state(
     last_rect: Optional[Rect] = None
     stable_frames = 0
     frame_count = 0
-    while time.monotonic() < deadline and frame_count < REFRESH_STATE_MAX_FRAMES:
+    while time.monotonic() < deadline:
         frame = _take_frame()
         frame_count += 1
         if frame is None:
@@ -206,13 +206,13 @@ def _wait_for_refresh_state(
             best_score = score
         if red_value is not None:
             last_red_value = red_value
-        if state is RefreshState.ERROR:
+        if state is RefreshState.ERROR or (expected is not None and state is not expected):
             last_state = RefreshState.ERROR
             last_rect = None
             stable_frames = 0
             continue
 
-        if state is last_state:
+        if state is last_state and rect == last_rect:
             stable_frames += 1
         else:
             last_state = state
@@ -223,13 +223,13 @@ def _wait_for_refresh_state(
             print(
                 f"连续 {stable_frames} 帧识别到{label}：{state_text}，"
                 f"模板分数 {_score_text(score)}，"
-                f"红色亮度 {_score_text(red_value)}/{REFRESH_RED_VALUE_THRESHOLD:.1f}"
+                f"按钮亮度 {_score_text(red_value)}"
             )
             return state, last_rect
 
     print(
         f"[ERROR] {frame_count} 帧内未能连续 {REFRESH_STATE_STABLE_FRAMES} 帧确认{label}，"
-        f"模板最高分 {_score_text(best_score)}，最近红色亮度 "
+        f"模板最高分 {_score_text(best_score)}，最近按钮亮度 "
         f"{_score_text(last_red_value)}"
     )
     return RefreshState.ERROR, None
@@ -258,16 +258,16 @@ def _rect_iou(first: Rect, second: Rect) -> float:
     return intersection / float(first_area + second_area - intersection)
 
 
-def _find_blue_ticket_rects(frame) -> list[Tuple[Rect, float]]:
-    """用普通/特惠两种图标模板找出当前货架上的全部蓝票。"""
-    top_left, bottom_right = REGIONS["blue_ticket"]
+def _find_product_rects(frame, product: str, thresholds: dict[str, float]) -> list[Tuple[Rect, float]]:
+    """同一货架可有多件同类商品，合并重复匹配框。"""
+    top_left, bottom_right = REGIONS[product]
     crop = frame[
         top_left[1] : bottom_right[1],
         top_left[0] : bottom_right[0],
     ]
     candidates: list[Tuple[Rect, float, str]] = []
 
-    for name, threshold in BLUE_TICKET_TEMPLATE_THRESHOLDS.items():
+    for name, threshold in thresholds.items():
         template = _load_cv_template(TEMPLATES[name])
         template_height, template_width = template.shape[:2]
         if crop.shape[0] < template_height or crop.shape[1] < template_width:
@@ -290,10 +290,10 @@ def _find_blue_ticket_rects(frame) -> list[Tuple[Rect, float]]:
             continue
         accepted.append((rect, score))
         LOGGER.match(
-            "blue_ticket",
+            product,
             name,
             score,
-            BLUE_TICKET_TEMPLATE_THRESHOLDS[name],
+            thresholds[name],
             rect,
             search_region=(
                 top_left[0],
@@ -303,6 +303,72 @@ def _find_blue_ticket_rects(frame) -> list[Tuple[Rect, float]]:
             ),
         )
     return accepted
+
+
+def _find_blue_ticket_rects(frame) -> list[Tuple[Rect, float]]:
+    return _find_product_rects(frame, "blue_ticket", BLUE_TICKET_TEMPLATE_THRESHOLDS)
+
+
+def _offset_region(frame, rect: Rect, offset: Rect):
+    x, y = rect[:2]
+    left, top, right, bottom = offset
+    return frame[max(0, y + top):y + bottom, max(0, x + left):x + right]
+
+
+def _shard_matches(region, asset) -> bool:
+    template = _load_cv_template(asset.path)
+    if any(a < b for a, b in zip(region.shape[:2], template.shape[:2])):
+        return False
+    scores = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
+    return cv2.minMaxLoc(scores)[1] >= asset.threshold
+
+
+def _read_shard_number(region, pattern: str) -> Optional[int]:
+    """只识别定位好的单个数字串，拒绝截断、低置信度和冲突结果。"""
+    if not region.size:
+        return None
+    enlarged = cv2.resize(region, None, fx=OCR_SCALE, fy=OCR_SCALE, interpolation=cv2.INTER_CUBIC)
+    try:
+        result = _get_ocr_engine().ocr(enlarged, cls=False, det=False)
+        if not result or not result[0] or len(result[0]) != 1:
+            return None
+        text, confidence = result[0][0]
+        text = str(text).strip()
+        if float(confidence) >= ASSETS.SHARD_OCR_CONFIDENCE and re.fullmatch(pattern, text):
+            return int(text)
+    except Exception as exc:
+        print(f"[WARN] 特惠黑碎数字识别失败：{exc}")
+    return None
+
+
+def _read_shard_count(frame, rect: Rect) -> Optional[int]:
+    corner = _offset_region(frame, rect, ASSETS.SHARD_COUNT_OFFSET)
+    for count, asset in ASSETS.SHARD_COUNT_TEMPLATES.items():
+        if _shard_matches(corner, asset):
+            return count
+    # 暂无三张实图，不把其他模板的漏匹配直接当作三张。
+    return _read_shard_number(_offset_region(frame, rect, ASSETS.SHARD_DIGIT_OFFSET), "[23]")
+
+
+def _read_shard_price(frame, rect: Rect) -> Optional[int]:
+    region = _offset_region(frame, rect, ASSETS.SHARD_PRICE_OFFSET)
+    price = _read_shard_number(region, r"[1-9][0-9]{1,2}")
+    if price is None and _shard_matches(region, ASSETS.I_SHARD_PRICE_40):
+        return 40
+    return price
+
+
+def _detect_special_shards(frame) -> tuple[dict[str, Optional[int]], ...]:
+    faces = _find_product_rects(frame, "shard_face", {"shard_face": ASSETS.I_SHARD_FACE.threshold})
+    offers = []
+    for rect, _ in sorted(faces, key=lambda item: (item[0][1], item[0][0])):
+        badge = _offset_region(frame, rect, ASSETS.SHARD_SPECIAL_OFFSET)
+        if not _shard_matches(badge, ASSETS.I_SHARD_SPECIAL):
+            continue
+        count = _read_shard_count(frame, rect)
+        price = _read_shard_price(frame, rect)
+        offers.append({"count": count, "price": price})
+    return tuple(offers)
 
 
 def _classify_blue_ticket_price(frame, ticket_rect: Rect) -> Tuple[Optional[str], dict[str, float]]:
@@ -579,7 +645,7 @@ def _wait_for_shop_landing() -> Tuple[str, Optional[Rect]]:
     return "error", None
 
 
-def _open_merchant_page() -> MerchantResult:
+def _open_merchant_page() -> RefreshState:
     entry_deadline = time.monotonic() + PAGE_WAIT_SECONDS
     landing, landing_rect = _wait_for_shop_landing()
     merchant_rect = landing_rect if landing == "merchant" else None
@@ -592,7 +658,7 @@ def _open_merchant_page() -> MerchantResult:
                 PAGE_WAIT_SECONDS,
             )
         if back_rect is None:
-            return MerchantResult.ERROR
+            return RefreshState.ERROR
         # 商店街也存在同一个左上返回键，因此只点一次，
         # 不能等待该模板消失，否则会继续退回庭院。
         _click_rect(back_rect, "退出热门推荐")
@@ -604,40 +670,43 @@ def _open_merchant_page() -> MerchantResult:
             PAGE_WAIT_SECONDS,
         )
         if merchant_rect is None:
-            return MerchantResult.ERROR
+            return RefreshState.ERROR
     elif landing == "error":
-        return MerchantResult.ERROR
+        return RefreshState.ERROR
 
     remaining = entry_deadline - time.monotonic()
     if merchant_rect is None or remaining <= 0:
-        return MerchantResult.ERROR
+        return RefreshState.ERROR
     if not _click_and_confirm(
         "merchant_entry",
         "神秘商店入口",
         merchant_rect,
         remaining,
     ):
-        return MerchantResult.ERROR
+        return RefreshState.ERROR
     refresh_state, _ = _wait_for_refresh_state(
         "神秘商店刷新状态",
         PAGE_WAIT_SECONDS,
     )
-    if refresh_state is RefreshState.ERROR:
-        return MerchantResult.ERROR
-    return MerchantResult.NO_BLUE_TICKET
+    return refresh_state
 
 
-def _detect_blue_ticket_price(
-    timeout: float = DETECTION_WAIT_SECONDS,
-) -> Tuple[bool, Optional[str]]:
-    """返回（是否看见蓝票，当前页面蓝票价格）。"""
+def _detect_shelf(timeout: float = DETECTION_WAIT_SECONDS) -> MerchantScan:
+    """蓝票命中后也要检查同一帧的特惠黑碎，两种价格独立记录。"""
     deadline = time.monotonic() + timeout
+    saw_frame = False
     saw_blue_ticket = False
+    shards = ()
     while time.monotonic() < deadline:
         frame = _take_frame()
         if frame is None:
             continue
+        saw_frame = True
         tickets = _find_blue_ticket_rects(frame)
+        if not shards or any(None in offer.values() for offer in shards):
+            found = _detect_special_shards(frame)
+            if found:
+                shards = found
         saw_blue_ticket = saw_blue_ticket or bool(tickets)
         detected_prices: list[str] = []
         for ticket_rect, _ticket_score in tickets:
@@ -652,26 +721,23 @@ def _detect_blue_ticket_price(
             unique_prices = set(detected_prices)
             if len(unique_prices) != 1:
                 print(f"[WARN] 同一货架蓝票价格识别结果冲突：{sorted(unique_prices)}")
-                return True, None
+                return MerchantScan(MerchantResult.UNKNOWN_PRICE, shards)
             price = next(iter(unique_prices))
-            if price == "50":
-                best_ticket_score = max(score for _, score in tickets)
-                print(
-                    "检测到最低价 50 蓝票，"
-                    f"蓝票图标匹配分数 {best_ticket_score:.3f}，停止继续刷新"
-                )
-                return True, "50"
-            print(f"检测到 {price} 蓝票，为防止蓝票被刷新，保留当前商店")
-            return True, price
+            print(f"检测到 {price} 蓝票")
+            # 同一货架可能有多张票。保留读清的价格，但不可为此刷掉未读清的票。
+            return MerchantScan(MerchantResult(f"blue_ticket_{price}"), shards,
+                                incomplete_ticket=len(detected_prices) != len(tickets))
 
+    if not saw_frame:
+        return MerchantScan(MerchantResult.ERROR)
     if saw_blue_ticket:
         print("[WARN] 看见蓝票图标但无法确认价格；为保护蓝票不会刷新")
-        return True, None
+        return MerchantScan(MerchantResult.UNKNOWN_PRICE, shards)
     print("当前货架没有识别到蓝票")
-    return False, None
+    return MerchantScan(MerchantResult.NO_BLUE_TICKET, shards)
 
 
-def _refresh_merchant_shop() -> RefreshState:
+def _refresh_merchant_shop(before_confirm=None) -> RefreshState:
     refresh_state, refresh_rect = _wait_for_refresh_state(
         "神秘商店刷新状态",
         PAGE_WAIT_SECONDS,
@@ -684,17 +750,13 @@ def _refresh_merchant_shop() -> RefreshState:
 
     _click_rect(refresh_rect, "刷新神秘商店")
 
-    if not _wait_and_click(
-        "confirm",
-        "刷新确认键",
-        CONFIRM_WAIT_SECONDS,
-    ):
+    _, confirm, _ = _wait_for_template("confirm", "刷新确认键", CONFIRM_WAIT_SECONDS)
+    if confirm is None or (before_confirm is not None and not before_confirm()):
         return RefreshState.ERROR
-
-    time.sleep(1.0)
+    # 付费确认只点一次，网络慢时继续等变暗，不能按旧画面重复提交。
+    _click_rect(confirm, "刷新确认键")
     final_state, _ = _wait_for_refresh_state(
-        "刷新后的神秘商店页面",
-        PAGE_WAIT_SECONDS,
+        "刷新后的神秘商店页面", PAGE_WAIT_SECONDS, expected=RefreshState.USED,
     )
     if final_state is not RefreshState.USED:
         print("[ERROR] 刷新确认后未识别到今日已刷新标志")
@@ -717,54 +779,58 @@ def _return_to_courtyard() -> bool:
     return main_rect is not None
 
 
-def check_merchant() -> MerchantResult:
-    """进入神秘商店 → 检测蓝票价格 → 无蓝票时尝试刷新 → 退出并返回结果。"""
+def check_merchant_shelf(*, should_refresh=None, before_confirm=None) -> MerchantScan:
+    """中控按实时价格决定是否刷新。独立运行时只刷新空货架。"""
     LOGGER.set_stage("进入神秘商店")
     utils.connect_to_mumu()
     print("开始奸商检测")
 
     # 1. 展开商店入口并确认进入神秘商店页。
     if not _ensure_store_menu_expanded():
-        return MerchantResult.ERROR
+        return MerchantScan(MerchantResult.ERROR)
     if not _wait_and_click("store_entry", "商店入口", ENTRY_WAIT_SECONDS):
-        return MerchantResult.ERROR
+        return MerchantScan(MerchantResult.ERROR)
 
-    page_result = _open_merchant_page()
-    if page_result is MerchantResult.ERROR:
-        return page_result
+    page_state = _open_merchant_page()
+    if page_state is RefreshState.ERROR:
+        return MerchantScan(MerchantResult.ERROR)
 
-    # 2. 先检测现有商品；有蓝票但价格不明时保留商店并继续任务。
-    LOGGER.set_stage("检测蓝票价格")
-    saw_blue_ticket, blue_ticket_price = _detect_blue_ticket_price()
-    unknown_price = saw_blue_ticket and blue_ticket_price is None
-    # 3. 仅没有蓝票时尝试刷新；真正刷新成功后才重新识别。
-    if not saw_blue_ticket:
+    LOGGER.set_stage("检测蓝票和特惠黑碎")
+    scan = _detect_shelf()
+    if scan.ticket is MerchantResult.ERROR:
+        return scan
+    if page_state is RefreshState.AVAILABLE and scan.incomplete_ticket:
+        print("[WARN] 同一货架还有蓝票价格未读清，保留本次货架")
+    elif page_state is RefreshState.AVAILABLE and (
+        should_refresh(scan) if should_refresh is not None
+        else scan.ticket is MerchantResult.NO_BLUE_TICKET and not scan.special_shards
+    ):
         LOGGER.set_stage("刷新神秘商店")
-        refresh_state = _refresh_merchant_shop()
+        refresh_state = _refresh_merchant_shop(before_confirm)
         if refresh_state is RefreshState.ERROR:
-            return MerchantResult.ERROR
-        if refresh_state is RefreshState.REFRESHED:
-            LOGGER.set_stage("复核刷新后商品")
-            saw_blue_ticket, blue_ticket_price = _detect_blue_ticket_price()
-            unknown_price = saw_blue_ticket and blue_ticket_price is None
+            return MerchantScan(MerchantResult.ERROR)
+        # 复核时若已变暗，旧货架的商品也不再可信。
+        page_state = RefreshState.USED
+        LOGGER.set_stage("复核刷新后商品")
+        scan = _detect_shelf()
+    uncertain = page_state is RefreshState.AVAILABLE and scan.incomplete_ticket
+    scan = replace(scan, refresh_state="uncertain" if uncertain else page_state.value)
 
-    # 4. 返回庭院后输出价格结果，避免页面残留影响下一任务。
+    for offer in scan.special_shards:
+        count = f"{offer['count']} 张" if offer["count"] else "数量未知"
+        price = f"{offer['price']} 勾玉" if offer["price"] else "价格未知"
+        print(f"特惠黑碎 {count}，总价 {price}，保留当前货架")
+
+    # 3. 返回庭院后才提交本次识别结果。
     LOGGER.set_stage("返回庭院")
     if not _return_to_courtyard():
-        return MerchantResult.ERROR
-    if unknown_price:
-        return MerchantResult.UNKNOWN_PRICE
-    if blue_ticket_price == "50":
-        return MerchantResult.BLUE_TICKET_50
-    if blue_ticket_price == "60":
-        return MerchantResult.BLUE_TICKET_60
-    if blue_ticket_price == "70":
-        return MerchantResult.BLUE_TICKET_70
-    if blue_ticket_price == "80":
-        return MerchantResult.BLUE_TICKET_80
-    if blue_ticket_price == "90":
-        return MerchantResult.BLUE_TICKET_90
-    return MerchantResult.NO_BLUE_TICKET
+        return MerchantScan(MerchantResult.ERROR)
+    return scan
+
+
+def check_merchant() -> MerchantResult:
+    """兼容只使用蓝票结果的调用方。"""
+    return check_merchant_shelf().ticket
 
 
 def run() -> bool:

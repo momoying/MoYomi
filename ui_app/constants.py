@@ -132,29 +132,34 @@ TASK_HIGHLIGHT_STYLES = {
         "width": 3,
     },
     "merchant_50": {
-        "colors": ("#6D28D9", "#087EA4", "#B45309"),
+        "colors": ("#392E21", "#463927"),
         "border": "#FFD166",
-        "width": 3,
+        "width": 2,
     },
     "merchant_60": {
-        "colors": ("#55339A", "#0F7490", "#0E7490"),
+        "colors": ("#113A41", "#164351"),
         "border": "#A5F3FC",
         "width": 2,
     },
     "merchant_70": {
-        "colors": ("#40308A", "#176B87", "#256D85"),
+        "colors": ("#163440", "#134051"),
         "border": "#67E8F9",
         "width": 2,
     },
     "merchant_80": {
-        "colors": ("#1E3A5F", "#274C77", "#315E79"),
+        "colors": ("#17304B", "#213E61"),
         "border": "#60A5FA",
         "width": 2,
     },
     "merchant_90": {
-        "colors": ("#222936", "#2D3544"),
-        "border": "#64748B",
+        "colors": ("#192F47", "#233A52"),
+        "border": "#74B4D7",
         "width": 1,
+    },
+    "merchant_shards": {
+        "colors": ("#362B55", "#47316B"),
+        "border": "#C4A6FF",
+        "width": 2,
     },
 }
 

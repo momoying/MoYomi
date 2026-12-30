@@ -108,7 +108,7 @@ def build_services(
             module.check_bounty
             if key == BOUNTY_TASK
             else (
-                module.check_merchant
+                module.check_merchant_shelf
                 if key == MERCHANT_TASK
                 else (
                     module.check_consignment_house
@@ -273,7 +273,11 @@ def _invoke_task_runner(
             MERCHANT_TASK: MERCHANT_RESULT_DETAILS,
             CONSIGNMENT_HOUSE_TASK: {CONSIGNMENT_ALREADY_PURCHASED, CONSIGNMENT_PURCHASED},
         }[task_name]
-        return replace(details, completed=task_result in valid_results, result=task_result)
+        return replace(
+            details, completed=task_result in valid_results, result=task_result,
+            special_shards=getattr(raw_result, "special_shards", ()) if task_name == MERCHANT_TASK else (),
+            refresh_state=getattr(raw_result, "refresh_state", None) if task_name == MERCHANT_TASK else None,
+        )
     elif task_name == HEART_TEAM_TASK:
         raw_value = getattr(raw_result, "value", raw_result)
         if raw_value == HEART_TEAM_BATTLES_COMPLETED_CLEANUP_FAILED:

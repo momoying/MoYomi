@@ -347,9 +347,54 @@ class TaskFlowTests(unittest.TestCase):
 
         ensure_locked.assert_not_called()
 
+    def test_kirin_crop_handles_changed_background_and_rechecks_same_icon(self):
+        import numpy as np
+
+        template = kirin.utils._load_template(kirin.TEMPLATES["guild_entry"])
+        height = kirin.ASSETS.GUILD_ENTRY_ICON_HEIGHT
+        width = template.shape[1]
+        opened = np.zeros((720, 1280, 3), dtype=np.uint8)
+        opened[620:620+height, 548:548+width] = template[:height]
+        moved = np.roll(opened, 8, axis=1)
+        closed = np.zeros_like(opened)
+        with (
+            patch.object(kirin, "_take_frame", return_value=opened),
+            patch.object(kirin.utils, "take_screenshot", side_effect=[opened, moved, closed]),
+            patch.object(kirin, "_click_rect") as click,
+            patch.object(kirin, "try_open_activity_menu_once") as fallback,
+            patch.object(kirin.time, "sleep"),
+        ):
+            self.assertTrue(kirin._enter_guild())
+        self.assertEqual(click.call_args_list, [
+            call((548, 620, 548+width, 620+height), "阴阳寮"),
+            call((556, 620, 556+width, 620+height), "阴阳寮"),
+        ])
+        fallback.assert_not_called()
+
+    def test_kirin_checks_guild_before_scroll_and_does_not_close_open_bar(self):
+        rect = (548, 620, 604, 640)
+        for initial in ({"guild_entry", "menu_scroll"}, {"store_entry", "menu_scroll"},
+                        {"menu_scroll"}, {"main"}):
+            with self.subTest(initial=initial), ExitStack() as stack:
+                frames = [initial, {"store_entry", "menu_scroll"}, {"guild_entry", "menu_scroll"}]
+                stack.enter_context(patch.object(kirin, "_take_frame", side_effect=frames))
+                stack.enter_context(patch.object(kirin.time, "sleep"))
+                match = stack.enter_context(patch.object(
+                    kirin, "_match", side_effect=lambda frame, name: (0.95, rect) if name in frame else (0.1, None),
+                ))
+                click = stack.enter_context(patch.object(kirin, "_click_rect"))
+                confirm = stack.enter_context(patch.object(kirin, "_click_and_confirm", return_value=True))
+                fallback = stack.enter_context(patch.object(kirin, "try_open_activity_menu_once", return_value=True))
+                self.assertTrue(kirin._enter_guild())
+                confirm.assert_called_once_with("guild_entry", "阴阳寮", rect, kirin.PAGE_WAIT_SECONDS)
+                self.assertEqual(click.call_count, int(initial == {"menu_scroll"}))
+                self.assertEqual(fallback.call_count, int(initial == {"main"}))
+                if "guild_entry" in initial or "store_entry" in initial:
+                    self.assertNotIn("menu_scroll", [c.args[1] for c in match.call_args_list])
+
     def test_kirin_already_challenged_skips_battle(self):
         mocks = self.stub(
-            kirin, _ensure_guild_menu_expanded=True, _wait_and_click=True,
+            kirin, _enter_guild=True, _wait_and_click=True,
             _wait_for_hunting_status="already_challenged",
             _challenge_and_confirm_completion=True, _return_to_main=True,
         )
@@ -360,11 +405,11 @@ class TaskFlowTests(unittest.TestCase):
             events.attach_mock(sleep, "sleep")
             self.assertIs(kirin.run(), True)
         self.assertEqual(events.mock_calls, [
-            call.click("guild_entry", "阴阳寮", kirin.PAGE_WAIT_SECONDS),
             call.click("hunting_entry", "狩猎战", kirin.PAGE_WAIT_SECONDS),
             call.sleep(1.0),
             call.status(),
         ])
+        mocks["_enter_guild"].assert_called_once_with()
         mocks["_challenge_and_confirm_completion"].assert_not_called()
         mocks["_return_to_main"].assert_called_once_with()
 

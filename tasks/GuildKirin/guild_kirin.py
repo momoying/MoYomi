@@ -42,6 +42,7 @@ utils.config["screenshot_speed"] = SCREENSHOT_INTERVAL
 
 
 MENU_WAIT_SECONDS = 12.0
+SCROLL_RETRY_SECONDS = 1.5
 PAGE_WAIT_SECONDS = 20.0
 PREPARE_WAIT_SECONDS = 30.0
 BATTLE_WAIT_SECONDS = 200.0
@@ -54,12 +55,19 @@ RETURN_WAIT_SECONDS = 20.0
 Rect = Tuple[int, int, int, int]
 
 
+def _matching_template(name: str):
+    """首次识别和点击后的复查共用同一块模板。"""
+    if name == "guild_entry":
+        return utils._load_template(TEMPLATES[name])[:ASSETS.GUILD_ENTRY_ICON_HEIGHT]
+    return TEMPLATES[name]
+
+
 def _match(frame, name: str) -> Tuple[Optional[float], Optional[Rect]]:
     top_left, bottom_right = REGIONS[name]
     score, rect = DEVICE.match(
         top_left,
         bottom_right,
-        TEMPLATES[name],
+        _matching_template(name),
         frame=frame,
     )
     threshold = MATCH_THRESHOLDS[name]
@@ -99,7 +107,7 @@ def _click_and_confirm(name: str, label: str, rect: Rect, timeout: float) -> boo
     return DEVICE.click_until_disappears(
         top_left,
         bottom_right,
-        TEMPLATES[name],
+        _matching_template(name),
         rect,
         threshold=MATCH_THRESHOLDS[name],
         timeout=timeout,
@@ -152,43 +160,42 @@ def _wait_and_click(name: str, label: str, timeout: float) -> bool:
     return True
 
 
-def _ensure_guild_menu_expanded() -> bool:
+def _enter_guild() -> bool:
+    """优先点击阴阳寮。每次考虑展开菜单前，先在同一帧排除功能栏已展开。"""
     deadline = time.monotonic() + MENU_WAIT_SECONDS
-    last_frame = None
-    fallback_clicked = False
+    next_scroll_click = None
+    wait_for_entry_only = False
 
     while time.monotonic() < deadline:
         frame = _take_frame()
         if frame is None:
             continue
-        last_frame = frame
         guild_score, guild_rect = _match(frame, "guild_entry")
         if guild_rect is not None:
             print(f"阴阳寮入口已显示，匹配分数 {guild_score:.3f}")
-            return True
+            return _click_and_confirm("guild_entry", "阴阳寮", guild_rect, PAGE_WAIT_SECONDS)
+
+        if wait_for_entry_only or _match(frame, "store_entry")[1] is not None:
+            wait_for_entry_only = True
+            continue
+        if next_scroll_click is not None and time.monotonic() < next_scroll_click:
+            continue
 
         scroll_score, scroll_rect = _match(frame, "menu_scroll")
         if scroll_rect is not None:
             print(f"功能栏未展开，识别到卷轴 {scroll_score:.3f}")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            if _click_and_confirm(
-                "menu_scroll",
-                "展开功能栏卷轴",
-                scroll_rect,
-                remaining,
-            ):
-                continue
-            return False
-
-        if not fallback_clicked and try_open_activity_menu_once(frame, LOGGER):
-            fallback_clicked = True
-            print("未识别到普通卷轴，已在庭院点击一次活动菜单共有区域")
+            # 卷轴可能在菜单展开后仍然可见，补点前必须重新检查阴阳寮。
+            _click_rect(scroll_rect, "展开功能栏卷轴")
+            next_scroll_click = time.monotonic() + SCROLL_RETRY_SECONDS
             time.sleep(SCREENSHOT_INTERVAL)
             continue
 
-    print("[ERROR] 未识别到阴阳寮入口、菜单卷轴或活动菜单")
+        if next_scroll_click is None and try_open_activity_menu_once(frame, LOGGER):
+            print("未识别到普通卷轴，已在庭院点击一次活动菜单共有区域")
+            wait_for_entry_only = True
+            time.sleep(SCREENSHOT_INTERVAL)
+
+    print("[ERROR] 等待阴阳寮入口超时")
     return False
 
 
@@ -363,9 +370,7 @@ def run() -> bool:
     print("开始寮麒麟任务")
 
     # 1. 从庭院展开阴阳寮入口，逐页进入狩猎战。
-    if not _ensure_guild_menu_expanded():
-        return False
-    if not _wait_and_click("guild_entry", "阴阳寮", PAGE_WAIT_SECONDS):
+    if not _enter_guild():
         return False
     if not _wait_and_click("hunting_entry", "狩猎战", PAGE_WAIT_SECONDS):
         return False
