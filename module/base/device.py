@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import random
+import time
 from typing import Any, Optional
 
+from module import humanize
 from module.base.assets import ClickAsset, ImageAsset, Rect
 from module.task_execution import check_stopped, record_frame
 
@@ -19,6 +20,7 @@ class TaskDevice:
     def __init__(self, backend: Any, logger: Any = None):
         self.backend = backend
         self.logger = logger
+        self._last_click_at: Optional[float] = None
 
     def screenshot(self):
         check_stopped()
@@ -63,7 +65,7 @@ class TaskDevice:
             min_x, max_x = left, right
         if min_y > max_y:
             min_y, max_y = top, bottom
-        return random.randint(min_x, max_x), random.randint(min_y, max_y)
+        return humanize.normal_int(min_x, max_x), humanize.normal_int(min_y, max_y)
 
     def click(
         self,
@@ -74,12 +76,21 @@ class TaskDevice:
         rect: Optional[Rect] = None,
         stage: Optional[str] = None,
         retry_on_failure: bool = True,
+        pre_delay: bool = True,
     ):
         check_stopped()
+        if pre_delay:
+            delay = humanize.pre_click_delay_s(self._last_click_at, time.monotonic())
+            if delay > 0:
+                time.sleep(delay)
+                check_stopped()
         if self.logger is not None and label and rect is not None:
             self.logger.click(stage or label, label, rect, (int(x), int(y)))
         options = {} if retry_on_failure else {"retry_on_failure": False}
-        return self.backend.adb_click(int(x), int(y), **options)
+        self._last_click_at = time.monotonic()
+        result = self.backend.adb_click(int(x), int(y), **options)
+        self._last_click_at = time.monotonic()
+        return result
 
     def click_rect(
         self,
@@ -88,9 +99,10 @@ class TaskDevice:
         label: str,
         stage: Optional[str] = None,
         inset: int = 5,
+        pre_delay: bool = True,
     ) -> tuple[int, int]:
         point = self.random_point(rect, inset=inset)
-        self.click(*point, label=label, rect=rect, stage=stage)
+        self.click(*point, label=label, rect=rect, stage=stage, pre_delay=pre_delay)
         return point
 
     def click_asset(
@@ -99,12 +111,14 @@ class TaskDevice:
         *,
         stage: Optional[str] = None,
         inset: int = 5,
+        pre_delay: bool = True,
     ) -> tuple[int, int]:
         return self.click_rect(
             asset.area,
             label=asset.name or stage or "固定区域",
             stage=stage,
             inset=inset,
+            pre_delay=pre_delay,
         )
 
     def click_until_disappears(self, *args, **kwargs):

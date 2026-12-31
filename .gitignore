@@ -29,19 +29,18 @@ cfg.txt
 
 # Local OCR models
 models/
+/models.zip
+
+# Windows 便携版构建缓存和分发包
+/.portable-cache/
+/dist/
 
 # Runtime logs and diagnostic screenshots
 *.log
 /error_screenshots/
-/config/baigui/sessions/
 /module/screenshot.png
 /module/截图/
 
 # Temporary files written by atomic JSON saves
 *.tmp
 /config/weekly_account_status.json
-
-# Unreleased Baigui prototype, local tests and screenshot fixtures
-/tasks/Baigui/
-/tests/test_baigui*.py
-/tests/fixtures/baigui/

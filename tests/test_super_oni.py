@@ -527,7 +527,6 @@ class SuperOniUiTests(IsolatedAsyncioTestCase):
         for name in ("tool_status", "tool_start_button", "start_button", "refresh_button",
                      "secret_attempts_field", "market_refresh_count_field", "running_badge", "running_badge_text"):
             setattr(ui, name, SimpleNamespace(disabled=False))
-        ui._build_baigui_controls()
         ui._build_super_oni_controls()
         ui.start_selected_tool()
         self.assertTrue(ui.tool_running)
@@ -565,7 +564,7 @@ class SuperOniUiTests(IsolatedAsyncioTestCase):
         self.assertIn("已返回觉醒一层", ui.tool_status.value)
         self.assertIn("50 / 50", ui.super_oni_progress.value)
 
-    async def test_real_progress_queue_updates_tickets_and_keeps_baigui_last(self):
+    async def test_real_progress_queue_updates_tickets_and_tool_order(self):
         class Dashboard(ToolsPageMixin, UiRuntimeMixin):
             pass
         ui = Dashboard()
@@ -583,4 +582,4 @@ class SuperOniUiTests(IsolatedAsyncioTestCase):
         self.assertIn("12 次", ui.super_oni_progress.value)
         self.assertIn("已返回觉醒一层", ui.super_oni_progress.value)
         ui.page.update.assert_called()
-        self.assertEqual(list(TOOL_LABELS)[-4:], ["super_oni", "rokudo", "duel_drop", "baigui"])
+        self.assertEqual(list(TOOL_LABELS)[-3:], ["super_oni", "rokudo", "duel_drop"])

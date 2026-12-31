@@ -105,7 +105,7 @@ class SettingsPageMixin:
         return ft.Container(
             width=210,
             padding=10,
-            bgcolor="#C9111827",
+            bgcolor=with_alpha(COLORS["panel"], "C9"),
             border=ft.Border.all(1, COLORS["border"]),
             border_radius=14,
             content=ft.Column(controls, spacing=4),
@@ -469,8 +469,9 @@ class SettingsPageMixin:
             self.task_settings_state = None
             self.task_settings_role.options = []
             self.task_settings_role.value = None
-            self.task_settings_message.value = f"读取账号状态失败：{exc}"
-            self.task_settings_message.color = COLORS["error"]
+            missing = isinstance(exc, FileNotFoundError)
+            self.task_settings_message.value = "请先在一键长草中添加账号。" if missing else f"读取账号状态失败：{exc}"
+            self.task_settings_message.color = COLORS["muted" if missing else "error"]
             for checkbox in self.task_settings_checks.values():
                 checkbox.disabled = True
             self.cross_region_enabled.disabled = True
@@ -1032,14 +1033,6 @@ class SettingsPageMixin:
         settings = self._read_settings_from_fields()
         if settings is None:
             return False
-        if hasattr(self, "baigui_options_control"):
-            try:
-                settings.update(self._baigui_settings_values())
-            except ValueError as exc:
-                self.settings_message.value = str(exc)
-                self.settings_message.color = COLORS["error"]
-                self._safe_update()
-                return False
         try:
             if hasattr(self, "rokudo"):
                 settings.update(self.rokudo.settings_values())

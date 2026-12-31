@@ -83,13 +83,7 @@ def _match(frame, name: str) -> Tuple[Optional[float], Optional[Rect]]:
 
 
 def _click_rect(rect: Rect, label: str) -> None:
-    left, top, right, bottom = rect
-    margin_x = max(1, (right - left) // 4)
-    margin_y = max(1, (bottom - top) // 4)
-    x = random.randint(left + margin_x, right - margin_x)
-    y = random.randint(top + margin_y, bottom - margin_y)
-    LOGGER.click(label, label, rect, (x, y))
-    DEVICE.click(x, y)
+    DEVICE.click_rect(rect, label=label)
 
 
 def _click_and_confirm(name: str, label: str, rect: Rect, timeout: float) -> bool:

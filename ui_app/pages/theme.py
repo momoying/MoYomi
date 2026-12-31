@@ -88,7 +88,7 @@ class ThemePageMixin:
                         border=ft.Border.all(1, "#66FFFFFF"),
                         tooltip=color,
                     ),
-                    ft.Text(label, size=10, color=COLORS["muted"]),
+                    ft.Text(label, size=11, color=COLORS["muted"]),
                 ],
                 spacing=3,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,

@@ -32,7 +32,7 @@ class RecoveryScenarioTests(unittest.TestCase):
         self.patches = [
             patch.object(recovery.DEVICE, "match", side_effect=self.match),
             patch.object(recovery.DEVICE, "screenshot", side_effect=self.screenshot),
-            patch.object(recovery.DEVICE, "click", side_effect=lambda x, y: self.clicks.append((x, y))),
+            patch.object(recovery.DEVICE, "click", side_effect=lambda x, y, **_kwargs: self.clicks.append((x, y))),
             patch.object(recovery.DEVICE, "back", side_effect=self.back),
             patch.object(recovery, "_save_failure_screenshot", side_effect=self.save),
             patch.object(recovery.time, "monotonic", side_effect=lambda: self.clock),

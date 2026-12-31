@@ -131,18 +131,7 @@ def _score_text(score: Optional[float]) -> str:
 
 
 def _click_region(rect: Rect, label: str, use_inner_margin: bool = True) -> None:
-    left, top, right, bottom = rect
-    if use_inner_margin:
-        margin_x = max(1, (right - left) // 4)
-        margin_y = max(1, (bottom - top) // 4)
-    else:
-        margin_x = 0
-        margin_y = 0
-
-    x = random.randint(left + margin_x, right - margin_x)
-    y = random.randint(top + margin_y, bottom - margin_y)
-    LOGGER.click(label, label, rect, (x, y))
-    DEVICE.click(x, y)
+    DEVICE.click_rect(rect, label=label, inset=5 if use_inner_margin else 0)
 
 
 def _click_and_confirm(name: str, label: str, rect: Rect, timeout: float) -> bool:

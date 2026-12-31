@@ -85,9 +85,14 @@ class AssistantDashboard(
             "正在运行",
             size=11,
             color=COLORS["active"],
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
         )
         self.running_badge = ft.Container(
             visible=False,
+            ink=True,
+            tooltip="点击查看运行日志",
+            on_click=self._on_running_badge_click,
             bgcolor=COLORS["active_bg"],
             border_radius=999,
             padding=ft.Padding.symmetric(horizontal=10, vertical=5),
@@ -104,7 +109,7 @@ class AssistantDashboard(
             content="开始",
             icon=ft.Icons.PLAY_ARROW_ROUNDED,
             bgcolor=COLORS["active"],
-            color="#07111F",
+            color=COLORS["on_active"],
             on_click=self.toggle_daily_run,
         )
         self.refresh_button = ft.IconButton(
@@ -368,7 +373,7 @@ class AssistantDashboard(
             tooltip="重新扫描 MuMu 实例",
             on_click=self._on_mumu_refresh,
         )
-        self.mumu_status = ft.Text(size=10, color=COLORS["muted"])
+        self.mumu_status = ft.Text(size=11, color=COLORS["muted"])
         self._update_mumu_status()
         self.same_region_name = ft.TextField(
             label="同区区名",
@@ -386,6 +391,8 @@ class AssistantDashboard(
         )
         self.screenshot_interval = ft.TextField(
             label="截图间隔（秒）",
+            helper="默认 0.5 · 越小反应越快，占用越高",
+            helper_max_lines=1,
             value=str(self.settings["screenshot_interval"]),
             keyboard_type=ft.KeyboardType.NUMBER,
             border_radius=10,
@@ -394,6 +401,8 @@ class AssistantDashboard(
         )
         self.battle_detection_interval = ft.TextField(
             label="战斗检测间隔（秒）",
+            helper="默认 2 · 战斗中检查是否结束",
+            helper_max_lines=1,
             value=str(self.settings["battle_detection_interval"]),
             keyboard_type=ft.KeyboardType.NUMBER,
             border_radius=10,
@@ -402,6 +411,8 @@ class AssistantDashboard(
         )
         self.recovery_retry_count = ft.TextField(
             label="任务恢复重试次数",
+            helper="默认 1 · 任务失败后尝试恢复的次数",
+            helper_max_lines=1,
             value=str(self.settings["recovery_retry_count"]),
             keyboard_type=ft.KeyboardType.NUMBER,
             border_radius=10,
@@ -410,6 +421,8 @@ class AssistantDashboard(
         )
         self.recovery_timeout_seconds = ft.TextField(
             label="恢复最长时间（秒）",
+            helper="默认 90 · 超时后放弃恢复",
+            helper_max_lines=1,
             value=str(self.settings["recovery_timeout_seconds"]),
             keyboard_type=ft.KeyboardType.NUMBER,
             border_radius=10,
@@ -418,6 +431,8 @@ class AssistantDashboard(
         )
         self.recovery_unknown_grace_seconds = ft.TextField(
             label="未知界面容忍时间（秒）",
+            helper="默认 10 · 认不出界面时的等待时间",
+            helper_max_lines=1,
             value=str(self.settings["recovery_unknown_grace_seconds"]),
             keyboard_type=ft.KeyboardType.NUMBER,
             border_radius=10,
@@ -426,6 +441,8 @@ class AssistantDashboard(
         )
         self.error_screenshot_keep_count = ft.TextField(
             label="报错截图保留数量",
+            helper="默认 20 · 0 表示不保留",
+            helper_max_lines=1,
             value=str(self.settings["error_screenshot_keep_count"]),
             keyboard_type=ft.KeyboardType.NUMBER,
             border_radius=10,
@@ -434,6 +451,8 @@ class AssistantDashboard(
         )
         self.log_max_lines = ft.TextField(
             label="日志行数",
+            helper="默认 300 · 超出后丢弃最早的日志",
+            helper_max_lines=1,
             value=str(self.settings["log_max_lines"]),
             keyboard_type=ft.KeyboardType.NUMBER,
             border_radius=10,
@@ -741,7 +760,7 @@ class AssistantDashboard(
             content="开始",
             icon=ft.Icons.PLAY_ARROW_ROUNDED,
             bgcolor=COLORS["active"],
-            color="#07111F",
+            color=COLORS["on_active"],
             on_click=self.toggle_selected_tool,
         )
 

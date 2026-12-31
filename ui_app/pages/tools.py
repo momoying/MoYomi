@@ -295,50 +295,6 @@ class ToolsPageMixin:
         if control is not None:
             control.color = COLORS["done"] if result["success"] else COLORS["error"]
 
-    def _build_baigui_controls(self):
-        self.baigui_preset_field = ft.TextField(
-            label="阵容", value="六级金鱼姬（荒川）", read_only=True, dense=True,
-        )
-        self.baigui_nickname_field = ft.TextField(
-            label="当前账号完整游戏昵称", value=self.settings.get("baigui_nickname", ""), dense=True,
-            helper="用于定位本人血量；留空时无法触发低血策略。", helper_max_lines=2,
-        )
-        self.baigui_return_home_field = ft.Checkbox(
-            label="完成后返回庭院", value=self.settings.get("baigui_return_home", True),
-        )
-        self.baigui_progress = ft.Text("阶段：未确认 · 回目：未确认\n本局：未完成 · 周币：未确认\n血量：未确认 · 经营：未确认", size=12, color=COLORS["muted"])
-        self.baigui_options_control = ft.Column(
-            [self.baigui_preset_field, ft.Text("每次完成一局后停止", size=12, color=COLORS["muted"]),
-             self.baigui_nickname_field, self.baigui_return_home_field, self.baigui_progress], spacing=8, visible=False,
-        )
-        return self.baigui_options_control
-
-    def _baigui_settings_values(self):
-        if type(self.baigui_return_home_field.value) is not bool:
-            raise ValueError("返回庭院必须为勾选状态")
-        return {"baigui_preset_name": DEFAULT_SETTINGS["baigui_preset_name"], "baigui_return_home": self.baigui_return_home_field.value,
-                "baigui_nickname": str(self.baigui_nickname_field.value or "").strip()}
-
-    def _set_baigui_controls_disabled(self, disabled):
-        for name in ('baigui_preset_field', 'baigui_nickname_field', 'baigui_return_home_field'):
-            control = getattr(self, name, None)
-            if control is not None:
-                control.disabled = disabled
-
-    def _apply_baigui_progress(self, progress):
-        if self.active_tool != "baigui":
-            return
-        def value(key):
-            item = progress.get(key)
-            return "未确认" if item is None else str(item)
-        completed = progress.get('completed_matches')
-        match_status = '已完成' if type(completed) is int and completed == 1 else '未完成' if type(completed) is int and completed == 0 else '未确认'
-        late = progress.get('late_game')
-        mode = '低血不留本金' if late is True else '保留50金币' if late is False else '未确认'
-        self.baigui_progress.value = (f"阶段：{value('stage')} · 回目：{value('round')}\n"
-                                      f"本局：{match_status} · 周币：{value('weekly')}\n"
-                                      f"血量：{value('life')} · 经营：{mode}")
-
     def _build_tool_selector(self) -> ft.Container:
         controls = []
         for key, label in TOOL_LABELS.items():
@@ -346,7 +302,7 @@ class ToolsPageMixin:
                 data=key,
                 padding=ft.Padding.symmetric(horizontal=20, vertical=10),
                 border_radius=8,
-                bgcolor="#171E2A",
+                bgcolor=COLORS["panel_alt"],
                 content=ft.Text(label, size=13, color=COLORS["text"]),
                 on_click=self._on_tool_selected,
             )
@@ -354,7 +310,7 @@ class ToolsPageMixin:
             controls.append(item)
         self._apply_tool_navigation_style()
         return ft.Container(
-            bgcolor="#20232B",
+            bgcolor=COLORS["panel"],
             border_radius=10,
             padding=4,
             content=ft.Row(controls, spacing=4, scroll=ft.ScrollMode.AUTO),
@@ -364,7 +320,7 @@ class ToolsPageMixin:
     def _apply_tool_navigation_style(self) -> None:
         for key, item in self.tool_nav_items.items():
             selected = key == self.active_tool
-            item.bgcolor = COLORS["active_bg"] if selected else "#171E2A"
+            item.bgcolor = COLORS["active_bg"] if selected else COLORS["panel_alt"]
             item.content.color = COLORS["active"] if selected else COLORS["text"]
             item.border = ft.Border.all(
                 1,
@@ -385,19 +341,12 @@ class ToolsPageMixin:
         self.secret_attempts_control.visible = tool_name == "secret_battle"
         self.market_refresh_count_control.visible = tool_name == "market_sniper"
         self.super_oni_options_control.visible = tool_name == "super_oni"
-        self.baigui_options_control.visible = tool_name == "baigui"
         self._show_rokudo_panel()
         self.tool_start_button.content = "全部启动" if tool_name == "super_oni" else "开始"
         self.tool_start_button.disabled = False
         if tool_name == "super_oni":
             self.tool_status.value = "请停留在觉醒一层界面，游戏将自动上阵"
             self.tool_status.color = COLORS["muted"]
-        elif tool_name == "baigui":
-            from tasks.Baigui.baigui import availability
-            status = availability()
-            self.tool_start_button.disabled = not status["ready"]
-            self.tool_status.value = status["reason"]
-            self.tool_status.color = COLORS["warning"]
         else:
             self.tool_status.value = "等待启动"
             self.tool_status.color = COLORS["muted"]
@@ -519,7 +468,6 @@ class ToolsPageMixin:
                     self._build_super_oni_controls(),
                     self.rokudo.options,
                     self.duel_options,
-                    self._build_baigui_controls(),
                     self.standard_tool_status,
                 ],
                 spacing=12,
@@ -647,14 +595,6 @@ class ToolsPageMixin:
                 return
             self.append_tool_log("ERROR", "一键长草正在运行，不能同时启动小工具")
             return
-        if self.active_tool == "baigui":
-            from tasks.Baigui.baigui import availability
-            status = availability()
-            if not status["ready"]:
-                self.tool_status.value = status["reason"]
-                self.tool_status.color = COLORS["warning"]
-                self._safe_update()
-                return
         if self.active_tool == "secret_battle":
             try:
                 attempts = int(str(self.secret_attempts_field.value).strip())
@@ -698,8 +638,6 @@ class ToolsPageMixin:
             return
 
         self.tool_stop_event.clear()
-        if self.active_tool == 'baigui':
-            self._apply_baigui_progress({'stage': '启动检查', 'completed_matches': 0})
         self._begin_tool_run()
         self._safe_update()
         self.page.run_thread(self._tool_worker, self.active_tool)
@@ -715,7 +653,6 @@ class ToolsPageMixin:
         self.refresh_button.disabled = True
         self.secret_attempts_field.disabled = True
         self.market_refresh_count_field.disabled = True
-        self._set_baigui_controls_disabled(True)
         self._set_super_oni_controls_disabled(True)
         self._set_global_settings_disabled(True)
         self.running_badge.visible = True
@@ -833,13 +770,6 @@ class ToolsPageMixin:
                         refresh_count=int(self.settings["market_sniper_refresh_count"]),
                         stop_event=self.tool_stop_event,
                     )
-                elif tool_name == "baigui":
-                    runner = lambda: module.run(
-                        stop_event=self.tool_stop_event,
-                        preset_name=self.settings["baigui_preset_name"], return_home=self.settings["baigui_return_home"],
-                        nickname=self.settings.get("baigui_nickname", ""),
-                        progress_callback=lambda progress: self.ui_queue.put(("baigui_progress", dict(progress))),
-                    )
                 elif tool_name == "duel_drop":
                     runner = lambda: module.run(
                         target=self.duel_run_target, stop_event=self.tool_stop_event,
@@ -947,7 +877,7 @@ class ToolsPageMixin:
         self.tool_start_button.content = "全部启动" if tool_name == "super_oni" else "开始"
         self.tool_start_button.icon = ft.Icons.PLAY_ARROW_ROUNDED
         self.tool_start_button.bgcolor = COLORS["active"]
-        self.tool_start_button.color = "#07111F"
+        self.tool_start_button.color = COLORS["on_active"]
         self.start_button.disabled = False
         self.refresh_button.disabled = False
         self.secret_attempts_field.disabled = False
@@ -956,7 +886,6 @@ class ToolsPageMixin:
             self.rokudo.finish(success, stopped, reason, error_picture)
         if tool_name == "duel_drop":
             self.duel_target.read_only = False
-        self._set_baigui_controls_disabled(False)
         self._set_super_oni_controls_disabled(False)
         if tool_name == "super_oni":
             self._sync_super_oni_controls()

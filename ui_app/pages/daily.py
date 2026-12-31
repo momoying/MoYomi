@@ -6,6 +6,8 @@ import asyncio
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import flet as ft
@@ -46,73 +48,158 @@ def _task_availability(now: datetime) -> tuple[bool, bool]:
     )
 
 
+def _update_running_summary(page: Any, detail: str = "") -> None:
+    """把当前账号、任务和队列进度写进页眉徽标，运行时不必翻日志也能知道进展。"""
+    base = getattr(page, "_run_badge_base", "")
+    badge_text = getattr(page, "running_badge_text", None)
+    if not getattr(page, "running", False) or not base or badge_text is None:
+        return
+    parts = [base]
+    total = getattr(page, "_run_queue_total", 0)
+    if total:
+        parts.append(f"{min(getattr(page, '_run_queue_index', 0), total)}/{total}")
+    if detail:
+        parts.append(detail)
+    badge_text.value = " · ".join(parts)
+
+def _refresh_single_task_chips(page: Any) -> None:
+    """按下拉框选项重建单任务芯片；下拉框只保存状态，界面上用芯片选择。"""
+    chips = getattr(page, "single_task_chips", None)
+    selector = getattr(page, "single_task_selector", None)
+    if chips is None or selector is None:
+        return
+    options = list(getattr(selector, "options", None) or [])
+    if not options:
+        chips.controls = [ft.Text("当前无可选任务", size=12, color=COLORS["muted"])]
+        return
+    selected = getattr(selector, "value", None)
+    disabled = bool(getattr(page, "running", False) or getattr(selector, "disabled", False))
+
+    def choose(event: Any) -> None:
+        if disabled:
+            return
+        selector.value = event.control.data
+        page._on_single_task_selected(SimpleNamespace(control=selector))
+        _refresh_single_task_chips(page)
+        page._safe_update()
+
+    chips.controls = [
+        ft.Container(
+            data=option.key,
+            on_click=choose,
+            border_radius=999,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=7),
+            bgcolor=COLORS["active_bg"] if option.key == selected else COLORS["panel_alt"],
+            border=ft.Border.all(1, COLORS["active"] if option.key == selected else COLORS["border"]),
+            opacity=0.5 if disabled else 1.0,
+            content=ft.Row(
+                [
+                    ft.Icon(
+                        TASK_ICONS.get(option.key, ft.Icons.CHECK_CIRCLE_OUTLINE_ROUNDED),
+                        size=15,
+                        color=COLORS["active"] if option.key == selected else COLORS["muted"],
+                    ),
+                    ft.Text(
+                        option.text,
+                        size=13,
+                        color=COLORS["active"] if option.key == selected else COLORS["text"],
+                    ),
+                ],
+                spacing=6,
+                tight=True,
+            ),
+        )
+        for option in options
+    ]
+
 class DailyPageMixin:
     def _build_daily_page(self) -> ft.Control:
+        self.single_task_chips = ft.Row(spacing=8, run_spacing=8, wrap=True)
         self.single_task_selector_panel = ft.Column(
             [
+                ft.Text("选择要单独运行的任务", size=12, color=COLORS["muted"]),
+                self.single_task_chips,
+            ],
+            spacing=8,
+            tight=True,
+            visible=self.single_task_mode,
+        )
+        _refresh_single_task_chips(self)
+
+        def option_row(title: str, hint: str, switch: ft.Switch) -> ft.Container:
+            return ft.Container(
+                bgcolor=COLORS["panel_alt"],
+                border_radius=12,
+                padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+                content=ft.Row(
+                    [
+                        ft.Column(
+                            [
+                                ft.Text(title, size=14, color=COLORS["text"]),
+                                ft.Text(hint, size=11, color=COLORS["muted"]),
+                            ],
+                            spacing=2,
+                            tight=True,
+                            expand=True,
+                        ),
+                        switch,
+                    ],
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            )
+
+        self.task_options_button = ft.IconButton(
+            icon=ft.Icons.TUNE_ROUNDED,
+            icon_color=COLORS["muted"],
+            width=40,
+            height=40,
+            tooltip="更多任务选项",
+            on_click=self.open_task_options_dialog,
+        )
+        self.task_options_dialog = ft.AlertDialog(
+            modal=True,
+            bgcolor=COLORS["panel"],
+            shape=ft.RoundedRectangleBorder(radius=20),
+            title=ft.Row(
+                [
+                    ft.Container(
+                        content=ft.Icon(ft.Icons.TUNE_ROUNDED, size=21, color=COLORS["active"]),
+                        alignment=ft.Alignment.CENTER,
+                        bgcolor=COLORS["active_bg"],
+                        border_radius=10,
+                        width=38,
+                        height=38,
+                    ),
+                    ft.Text("任务选项", size=19, weight=ft.FontWeight.W_600),
+                ],
+                spacing=11,
+            ),
+            content=ft.Column(
+                [
+                    option_row("隐藏不可用任务", "不显示未开放或已关闭的任务", self.hide_unavailable_tasks),
+                    option_row("单任务模式", "只运行一个指定任务，不跑完整队列", self.single_task_mode_switch),
+                    self.single_task_selector_panel,
+                ],
+                spacing=10,
+                tight=True,
+                width=380,
+            ),
+            actions=[ft.FilledButton(content="完成", on_click=self.close_task_options_dialog)],
+        )
+        self._refresh_task_options_button()
+        task_filter = ft.Column(
+            [
                 ft.Text(
-                    "选择任务",
+                    "任务类型",
                     size=12,
                     color=COLORS["muted"],
                     text_align=ft.TextAlign.CENTER,
                 ),
-                self.single_task_selector,
+                self.task_mode_selector,
             ],
             spacing=1,
             tight=True,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            visible=self.single_task_mode,
-        )
-        task_filter = ft.Row(
-            [
-                ft.Column(
-                    [
-                        ft.Text(
-                            "任务类型",
-                            size=12,
-                            color=COLORS["muted"],
-                            text_align=ft.TextAlign.CENTER,
-                        ),
-                        self.task_mode_selector,
-                    ],
-                    spacing=1,
-                    tight=True,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-                ft.Container(width=1, height=46, bgcolor=COLORS["border"]),
-                ft.Column(
-                    [
-                        ft.Text(
-                            "隐藏不可用任务",
-                            size=12,
-                            color=COLORS["muted"],
-                            text_align=ft.TextAlign.CENTER,
-                        ),
-                        self.hide_unavailable_tasks,
-                    ],
-                    spacing=1,
-                    tight=True,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-                ft.Column(
-                    [
-                        ft.Text(
-                            "单任务模式",
-                            size=12,
-                            color=COLORS["muted"],
-                            text_align=ft.TextAlign.CENTER,
-                        ),
-                        self.single_task_mode_switch,
-                    ],
-                    spacing=1,
-                    tight=True,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-                self.single_task_selector_panel,
-            ],
-            spacing=10,
-            tight=True,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
         self.important_results_chips = ft.Row(
             spacing=8,
@@ -121,7 +208,7 @@ class DailyPageMixin:
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
         self.important_results_bar = ft.Container(
-            bgcolor="#AA171E2A",
+            bgcolor=with_alpha(COLORS["panel_alt"], "AA"),
             border=ft.Border.all(1, COLORS["border"]),
             border_radius=12,
             padding=ft.Padding.symmetric(horizontal=12, vertical=8),
@@ -145,8 +232,29 @@ class DailyPageMixin:
                 spacing=8,
             ),
         )
+        self.environment_message = ft.Text(size=12, color=COLORS["warning"], expand=True)
+        self.environment_bar = ft.Container(
+            visible=False,
+            bgcolor=COLORS["warning_bg"],
+            border=ft.Border.all(1, COLORS["warning"]),
+            border_radius=12,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+            content=ft.Row(
+                [
+                    ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=18, color=COLORS["warning"]),
+                    self.environment_message,
+                    ft.TextButton(
+                        content="去设置",
+                        style=ft.ButtonStyle(color=COLORS["warning"]),
+                        on_click=self._open_global_settings,
+                    ),
+                ],
+                spacing=8,
+            ),
+        )
+        self._refresh_environment_bar()
         accounts_content = ft.Column(
-            [self.important_results_bar, self.cards_grid],
+            [self.environment_bar, self.important_results_bar, self.cards_grid],
             spacing=10,
             expand=True,
         )
@@ -162,6 +270,7 @@ class DailyPageMixin:
                 [
                     self.refresh_button,
                     self.schedule_button,
+                    self.task_options_button,
                     self.start_button,
                 ],
                 spacing=8,
@@ -186,7 +295,50 @@ class DailyPageMixin:
         return body
 
 
+    def _first_accounts_form(self):
+        """无账号文件时允许直接录入，仍可切换到小工具。"""
+        def account_field(label):
+            return ft.TextField(label=label, multiline=True, min_lines=2, max_lines=5,
+                                border_radius=10, text_size=14, focused_border_color=COLORS["active"])
+
+        ios, android = account_field("iOS 账号"), account_field("Android 账号")
+        hint = ft.Text("两个系统都有角色时，在两栏填入同一个账号名。", color=COLORS["muted"], size=12)
+
+        def save(_):
+            try:
+                controller.create_initial_accounts(ios.value or "", android.value or "", controller.STATUS_PATH)
+            except FileExistsError:
+                self.append_log("WARN", "已存在账号记录，保留现有数据。")
+            except (OSError, ValueError) as exc:
+                hint.value, hint.color = str(exc), COLORS["error"]
+                self._safe_update()
+                return
+            self._reload_task_settings_roles(update=False)
+            self.refresh_cards()
+            self.append_log("INFO", "账号已加载，请在设置中核对模拟器路径、实例和区服。")
+
+        return ft.Container(
+            col=12, padding=20, bgcolor=COLORS["panel_alt"], border_radius=14,
+            content=ft.Column([
+                ft.Text("添加游戏账号", size=18, weight=ft.FontWeight.W_600, color=COLORS["text"]),
+                ft.Text("按游戏切换账号列表中的名称填写，每行一个，不要填写密码。", size=13, color=COLORS["text"]),
+                ios, android, hint,
+                ft.Button(content="保存账号", icon=ft.Icons.CHECK_ROUNDED, on_click=save,
+                          bgcolor=COLORS["active"], color=COLORS["page"]),
+            ], spacing=14, tight=True),
+        )
+
     def refresh_cards(self, update: bool = True) -> bool:
+        if not controller.STATUS_PATH.exists():
+            self.cards.clear()
+            if not hasattr(self, "_account_setup"):
+                self._account_setup = self._first_accounts_form()
+            self.cards_grid.controls = [self._account_setup]
+            self._last_task_availability = _task_availability(datetime.now().astimezone())
+            self._refresh_task_summary()
+            if update:
+                self._safe_update()
+            return False
         try:
             daily_state, migrated = controller.load_state(controller.STATUS_PATH)
             if migrated:
@@ -500,7 +652,37 @@ class DailyPageMixin:
         return True
 
 
+    def _environment_issues(self) -> list[str]:
+        """列出会让任务无法启动的环境缺项；只检查必填且可本地判断的内容。"""
+        issues: list[str] = []
+        adb_field = getattr(self, "adb_path_field", None)
+        if adb_field is not None and not Path(str(adb_field.value or "").strip()).is_file():
+            issues.append("ADB 路径无效")
+        mumu_instance = getattr(self, "mumu_instance", None)
+        if mumu_instance is not None and not mumu_instance.value:
+            issues.append("未选择 MuMu 模拟器实例")
+        return issues
+
+
+    def _refresh_environment_bar(self) -> None:
+        bar = getattr(self, "environment_bar", None)
+        if bar is None:
+            return
+        issues = self._environment_issues()
+        bar.visible = bool(issues)
+        self.environment_message.value = "运行环境未就绪：" + "；".join(issues)
+
+
+    def _open_global_settings(self, _event: Any = None) -> None:
+        """从环境提示条直接跳到全局设置页。"""
+        self._show_section("settings", update=False)
+        self._on_settings_navigation_click(SimpleNamespace(control=SimpleNamespace(data="global")))
+
+
     def _refresh_task_summary(self) -> None:
+        refresh_environment = getattr(self, "_refresh_environment_bar", None)
+        if refresh_environment is not None:
+            refresh_environment()
         unfinished_statuses = {"pending", "active", "error"}
         due_systems = sum(
             any(
@@ -610,7 +792,7 @@ class DailyPageMixin:
         button.content = "显示全部" if active else "只看有结果"
         button.icon = ft.Icons.FILTER_ALT_OFF_ROUNDED if active else ft.Icons.FILTER_ALT_ROUNDED
         button.tooltip = "显示全部角色" if active else "只显示发现勾协、蓝票或特惠黑碎的角色"
-        button.color = "#07111F" if active else COLORS["active"]
+        button.color = COLORS["on_active"] if active else COLORS["active"]
         button.bgcolor = COLORS["active"] if active else "transparent"
 
 
@@ -709,6 +891,7 @@ class DailyPageMixin:
         self.single_task_selector.hint_text = (
             "请选择任务" if task_names else "当前无可选任务"
         )
+        _refresh_single_task_chips(self)
 
 
     def _set_single_task_mode(
@@ -725,7 +908,9 @@ class DailyPageMixin:
         self.single_task_name = None
         self.single_task_mode_switch.value = enabled
         self.single_task_selector_panel.visible = enabled
+        self._refresh_task_options_button()
         self.single_task_selector.value = None
+        _refresh_single_task_chips(self)
         self.start_button.disabled = enabled
         if refresh_cards:
             self.refresh_cards(update=False)
@@ -757,6 +942,22 @@ class DailyPageMixin:
         self.refresh_cards(update=False)
         self._safe_update()
 
+
+    def open_task_options_dialog(self, _event: Any = None) -> None:
+        self.page.show_dialog(self.task_options_dialog)
+
+
+    def close_task_options_dialog(self, _event: Any = None) -> None:
+        self.page.pop_dialog()
+
+
+    def _refresh_task_options_button(self) -> None:
+        """单任务模式开启时点亮按钮，避免选项收进弹窗后用户忘记自己处于该模式。"""
+        active = bool(getattr(self, "single_task_mode", False))
+        if not hasattr(self, "task_options_button"):
+            return
+        self.task_options_button.icon_color = COLORS["warning"] if active else COLORS["muted"]
+        self.task_options_button.tooltip = "更多任务选项（单任务模式已开启）" if active else "更多任务选项"
 
     def open_schedule_dialog(self, _event: Any = None) -> None:
         now = datetime.now().astimezone()
@@ -960,6 +1161,7 @@ class DailyPageMixin:
         self.refresh_button.disabled = True
         self.task_mode_selector.disabled = True
         self.single_task_selector.disabled = True
+        _refresh_single_task_chips(self)
         self.single_task_mode_switch.disabled = True
         self.schedule_button.disabled = True
         self._set_global_settings_disabled(True)
@@ -976,6 +1178,9 @@ class DailyPageMixin:
             f"单任务运行中 · {run_label}" if selected_task else f"{run_label}任务运行中"
         )
         self.settings_message.value = ""
+        self._run_badge_base = self.running_badge_text.value
+        self._run_queue_total = 0
+        self._run_queue_index = 0
         self.append_log("INFO", f"开始 · {run_label}")
         self._safe_update()
         self.page.run_thread(self._controller_worker)
@@ -1041,12 +1246,13 @@ class DailyPageMixin:
         self.start_button.content = "开始"
         self.start_button.icon = ft.Icons.PLAY_ARROW_ROUNDED
         self.start_button.bgcolor = COLORS["active"]
-        self.start_button.color = "#07111F"
+        self.start_button.color = COLORS["on_active"]
         self.refresh_button.disabled = False
         if hasattr(self, "task_mode_selector"):
             self.task_mode_selector.disabled = False
         if hasattr(self, "single_task_selector"):
             self.single_task_selector.disabled = False
+            _refresh_single_task_chips(self)
         if hasattr(self, "single_task_mode_switch"):
             self.single_task_mode_switch.disabled = False
         self.start_button.disabled = getattr(self, "single_task_mode", False) and not getattr(
@@ -1070,6 +1276,11 @@ class DailyPageMixin:
             self._append_log_now("ERROR", "本轮执行失败")
 
 
+    def _on_running_badge_click(self, _event: Any = None) -> None:
+        """点击运行徽标，回到正在运行的页面查看日志。"""
+        self._show_section("daily" if self.running else "tools")
+
+
     def handle_controller_event(self, event: dict[str, Any]) -> None:
         """中控回调在工作线程执行，只负责将状态事件入队。"""
         self.ui_queue.put(("controller_event", event))
@@ -1084,9 +1295,13 @@ class DailyPageMixin:
 
         if event_type == "queue_built":
             queue = event.get("queue", [])
+            self._run_queue_total = len(queue)
+            _update_running_summary(self)
             self._append_log_now("INFO", f"待执行 · {len(queue)} 组" if queue else "暂无待办")
         elif event_type == "account_started" and card is not None:
             self.current_key = key
+            self._run_queue_index = getattr(self, "_run_queue_index", 0) + 1
+            _update_running_summary(self, str(account))
             card.set_phase("active", "正在切换账号")
         elif event_type == "account_phase" and card is not None:
             card.set_phase("active", "正在登录游戏")
@@ -1108,6 +1323,7 @@ class DailyPageMixin:
             if task_name in {controller.BOUNTY_TASK, controller.MERCHANT_TASK}:
                 card.task_views[task_name].set_highlight(False)
             card.set_phase("active", f"正在执行：{controller.TASK_LABELS[task_name]}")
+            _update_running_summary(self, f"{account} · {controller.TASK_LABELS[task_name]}")
         elif event_type == "task_battle_progress" and card is not None:
             task_name = event.get("task")
             if task_name in card.task_views:

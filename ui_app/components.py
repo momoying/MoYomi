@@ -394,6 +394,8 @@ class AccountCardView:
         border_color = COLORS.get(status, COLORS["border"])
         border_width = 2 if status in {"active", "error"} else 1
         self.control.border = ft.Border.all(border_width, border_color)
+        # 出错卡片整体泛红，多张卡片时一眼能找到需要介入的角色。
+        self.control.bgcolor = COLORS["error_bg"] if status == "error" else COLORS["panel_alt"]
 
     def refresh_overall(self) -> None:
         task_statuses = {view.status for view in self.task_views.values()}
@@ -495,13 +497,13 @@ class TaskStatusView:
             "warning": (ft.Icons.PAUSE_CIRCLE_ROUNDED, COLORS["warning"], COLORS["warning_bg"]),
             "unavailable": (
                 TASK_ICONS[self.task_name],
-                "#566174",
-                "#171E2A",
+                COLORS["disabled"],
+                COLORS["panel_alt"],
             ),
             "disabled": (
                 ft.Icons.BLOCK_ROUNDED,
-                "#566174",
-                "#171E2A",
+                COLORS["disabled"],
+                COLORS["panel_alt"],
             ),
             "pending": (
                 TASK_ICONS[self.task_name],

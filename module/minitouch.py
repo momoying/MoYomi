@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager, suppress
 from queue import Empty, SimpleQueue
 
+from module import humanize
 from module.task_execution import check_stopped
 
 
@@ -134,7 +135,13 @@ class TouchInput:
     def tap(self, x, y):
         if not self._contains(x, y):
             return None
-        return self._send(self._point("d", x, y) + "u 0\nc\n")
+        hold_ms = humanize.tap_hold_ms()
+        hold = f"w {hold_ms}\n" if hold_ms > 0 else ""
+        result = self._send(self._point("d", x, y) + hold + "u 0\nc\n")
+        if result and hold_ms > 0:
+            # 与 swipe 一致：等触点抬起后再返回，避免后续截图早于点击完成。
+            time.sleep(hold_ms / 1000)
+        return result
 
     def swipe(self, x1, y1, x2, y2, duration_ms):
         if not self._contains(x1, y1) or not self._contains(x2, y2):

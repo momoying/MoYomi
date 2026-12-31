@@ -52,7 +52,8 @@ class RokuDoTests(TestCase):
             poll=Mock(return_value=None),
             stdout=BytesIO(viewport + b"v 1\n^ 10 720 1280 0\n$ 123\n"),
         )
-        with patch.object(minitouch.subprocess, "Popen", return_value=process):
+        with patch.object(minitouch.subprocess, "Popen", return_value=process), \
+                patch.object(minitouch.humanize, "tap_hold_ms", return_value=0):
             with minitouch.touch_session("adb.exe", "test-device") as device:
                 self.assertTrue(device.tap(1279, 0))
                 self.assertIsNone(device.tap(1280, 0))
@@ -62,6 +63,16 @@ class RokuDoTests(TestCase):
         process.stdin.write.assert_called_once_with(b"d 0 720 1280 0\nc\nu 0\nc\n")
         process.stdin.close.assert_called_once()
         process.wait.assert_called_once_with(timeout=1)
+
+    def test_minitouch_tap_holds_contact_for_humanized_duration(self):
+        process = Mock(poll=Mock(return_value=None))
+        device = minitouch.TouchInput(process, 0, 1280, 720, 1279, 719, 50)
+        with patch.object(minitouch.time, "sleep") as wait, \
+                patch.object(minitouch.humanize, "tap_hold_ms", return_value=90):
+            self.assertTrue(device.tap(10, 20))
+
+        process.stdin.write.assert_called_once_with(b"d 0 10 20 50\nc\nw 90\nu 0\nc\n")
+        wait.assert_called_once_with(.09)
 
     def test_minitouch_swipe_preserves_duration_and_releases_contact(self):
         process = Mock(poll=Mock(return_value=None))
@@ -377,7 +388,7 @@ class RokuDoTests(TestCase):
             patch.object(rokudo, "_wait"),
         ):
             self.assertFalse(rokudo.run(1, click_callback=callback))
-        click.assert_called_once_with(658, 440, retry_on_failure=False)
+        click.assert_called_once_with(658, 440, retry_on_failure=False, pre_delay=False)
         callback.assert_called_once_with("normal_node", (658, 440))
 
     def test_blocked_retry_does_not_consume_the_retry_budget(self):
@@ -402,7 +413,7 @@ class RokuDoTests(TestCase):
             patch.object(rokudo, "ISLAND_RETRY_LIMIT", 1),
         ):
             self.assertEqual(rokudo._wait_for_page(rokudo.NODE_PAGES["鏖战"], 5, None, previous=selected), arrived)
-        click.assert_called_once_with(658, 438, retry_on_failure=False)
+        click.assert_called_once_with(658, 438, retry_on_failure=False, pre_delay=False)
 
     def test_scaled_high_priority_island_clicks_only_matched_text(self):
         frame = island_map()
@@ -448,7 +459,7 @@ class RokuDoTests(TestCase):
             patch.object(rokudo.DEVICE, "screenshot", side_effect=[distant, near]) as capture,
             patch.object(rokudo.DEVICE, "click") as click,
             patch.object(rokudo, "_wait"),
-            patch.object(rokudo.random, "uniform") as click_delay,
+            patch("module.humanize.pre_click_delay_s") as click_delay,
         ):
             self.assertFalse(rokudo.run(1))
 

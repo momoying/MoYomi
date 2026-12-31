@@ -455,6 +455,22 @@ def _normalize_system_state(raw: Any) -> dict[str, Any]:
     return state
 
 
+def create_initial_accounts(ios: str, android: str, path: Path = STATUS_PATH) -> None:
+    """首次启动只创建用户明确填入的角色，不能覆盖其他窗口刚保存的进度。"""
+    accounts = {}
+    for system, text in (("IOS", ios), ("Android", android)):
+        for line in text.splitlines():
+            name = line.strip()
+            if name:
+                account = accounts.setdefault(name, {"systems": {}})
+                account["systems"][system] = _empty_system_state()
+    if not accounts:
+        raise ValueError("请至少填写一个账号名。")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as output:
+        json.dump({"version": STATUS_VERSION, "accounts": accounts}, output, ensure_ascii=False, indent=2)
+
+
 def load_state(path: Path = STATUS_PATH) -> tuple[dict[str, Any], bool]:
     """加载 v7 状态；所有账号均可按系统启用跨区任务。"""
     with Path(path).open("r", encoding="utf-8") as file:

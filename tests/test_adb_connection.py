@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from io import StringIO
 from unittest.mock import Mock, patch
 
-from module import automation
+from module import automation, humanize
 from module.base.device import TaskDevice
 
 
@@ -167,6 +167,12 @@ class AdbConnectionTests(unittest.TestCase):
         start.assert_called_once_with(automation.adb_path, automation.adb_port)
         device.swipe.assert_called_once_with(11, 22, 33, 44, 200)
         self.assertEqual([call.args[0][-2:] for call in self.run.call_args_list], [["50", "60"], ["70", "80"]])
+
+    def test_adb_tap_stays_input_tap_even_when_humanized(self):
+        self.run.return_value = result()
+        with patch.object(humanize, "ENABLED", True):
+            self.assertTrue(automation.adb_click(10, 20))
+        self.assertEqual(self.run.call_args.args[0][-4:], ["input", "tap", "10", "20"])
 
     def test_taskdevice_passes_opt_out_and_preserves_default_backend_calls(self):
         backend = Mock()

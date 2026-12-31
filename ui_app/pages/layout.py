@@ -32,7 +32,7 @@ class LayoutMixin:
         self._window_work_area = work_area
         width, height = fit_window(work_area)
         window = self.page.window
-        window.min_width, window.min_height = min(800, width), min(520, height)
+        window.min_width, window.min_height = min(960, width), min(600, height)
         if initial:
             window.width, window.height = width, height
         elif not window.maximized and not window.full_screen and not window.minimized:
@@ -148,7 +148,7 @@ class LayoutMixin:
         )
         header = ft.Container(
             padding=ft.Padding.symmetric(horizontal=24, vertical=14),
-            bgcolor="#E60D1422",
+            bgcolor=with_alpha(darken(COLORS["panel"], 0.22), "E6"),
             border=ft.Border(bottom=ft.BorderSide(1, COLORS["border"])),
             content=ft.Row(
                 [
@@ -234,32 +234,40 @@ class LayoutMixin:
 
     def _build_navigation(self) -> ft.Container:
         labels = (
-            ("daily", "一键长草"),
-            ("tools", "小工具"),
-            ("settings", "设置"),
+            ("daily", "一键长草", ft.Icons.TASK_ALT_ROUNDED),
+            ("tools", "小工具", ft.Icons.HANDYMAN_ROUNDED),
+            ("settings", "设置", ft.Icons.SETTINGS_ROUNDED),
         )
         controls = []
-        for key, label in labels:
+        for key, label, icon in labels:
             item = ft.Container(
                 data=key,
                 height=48,
                 expand=True,
                 alignment=ft.Alignment.CENTER,
-                content=ft.Text(
-                    label,
-                    size=15,
-                    weight=ft.FontWeight.W_600,
-                    color=COLORS["text"],
+                content=ft.Row(
+                    [
+                        ft.Icon(icon, size=19, color=COLORS["text"]),
+                        ft.Text(
+                            label,
+                            size=15,
+                            weight=ft.FontWeight.W_600,
+                            color=COLORS["text"],
+                        ),
+                    ],
+                    spacing=8,
+                    alignment=ft.MainAxisAlignment.CENTER,
                 ),
                 border=ft.Border(
                     bottom=ft.BorderSide(3, "transparent"),
                 ),
                 on_click=self._on_navigation_click,
+                on_hover=self._on_navigation_hover,
             )
             self.nav_items[key] = item
             controls.append(item)
         return ft.Container(
-            bgcolor="#E6111827",
+            bgcolor=with_alpha(COLORS["panel"], "E6"),
             border=ft.Border(bottom=ft.BorderSide(1, COLORS["border"])),
             content=ft.Row(controls, spacing=0),
         )
@@ -268,13 +276,24 @@ class LayoutMixin:
     def _apply_navigation_style(self) -> None:
         for key, item in self.nav_items.items():
             selected = key == self.active_section
-            item.content.color = COLORS["active"] if selected else COLORS["text"]
+            for control in item.content.controls:
+                control.color = COLORS["active"] if selected else COLORS["text"]
+            item.bgcolor = with_alpha(COLORS["active"], "1A") if selected else None
             item.border = ft.Border(
                 bottom=ft.BorderSide(
                     3,
                     COLORS["active"] if selected else "transparent",
                 )
             )
+
+
+    def _on_navigation_hover(self, event: Any) -> None:
+        """悬停时给未选中的页签加一层淡淡的主题色底，提示可点击。"""
+        item = event.control
+        if item.data == self.active_section:
+            return
+        item.bgcolor = with_alpha(COLORS["active"], "12") if str(event.data).lower() == "true" else None
+        self._safe_update()
 
 
     def _on_navigation_click(self, event: Any) -> None:
@@ -289,6 +308,8 @@ class LayoutMixin:
         if section == "settings" and self.active_settings_section == "heart":
             self.heart_editor.reload()
         self.content_host.content = self.section_pages[section]
+        if section == "daily":
+            self._refresh_environment_bar()
         self._apply_navigation_style()
         if update:
             self._safe_update()

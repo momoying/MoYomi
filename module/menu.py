@@ -62,9 +62,7 @@ def try_open_activity_menu_once(frame, logger: "TaskLogger") -> bool:
         search_region=search_rect,
     )
 
-    left, top, right, bottom = MENU_SAFE_CLICK_REGION
-    x = random.randint(left, right)
-    y = random.randint(top, bottom)
+    x, y = DEVICE.random_point(MENU_SAFE_CLICK_REGION, inset=0)
     logger.click(
         "菜单兜底",
         "活动小狐狸/普通卷轴共有区域",

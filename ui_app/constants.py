@@ -21,7 +21,6 @@ TOOL_MODULE_PATHS = {
     "super_oni": TOOLS_DIR / "SuperOni" / "super_oni.py",
     "rokudo": TOOLS_DIR / "RokuDo" / "rokudo.py",
     "duel_drop": TOOLS_DIR / "DuelDrop" / "duel_drop.py",
-    "baigui": TOOLS_DIR / "Baigui" / "baigui.py",
 }
 
 TOOL_LABELS = {
@@ -31,15 +30,12 @@ TOOL_LABELS = {
     "super_oni": "超鬼王刷票",
     "rokudo": "六道之门",
     "duel_drop": "斗技掉分",
-    # 百鬼棋局仍在完善，始终保留在工具栏最右侧；新工具放在它前面。
-    "baigui": "百鬼棋局",
 }
 
 TOOL_DESCRIPTIONS = {
     "duel_drop": "从斗技大厅启动。匹配后自动退出战斗，回到大厅时分数不高于目标即停止。单场扣分可能使分数低于目标。",
     "rokudo": "自动挑战茨木路线，支持从开启页、继续页或探索途中启动。",
     "super_oni": "从觉醒一层界面启动，自动锁定阵容，按各实例选择设置觉醒加成；达到 50/50 后关闭使用的加成，返回觉醒一层停止。",
-    "baigui": "操作当前账号，每次完成一局。六级金鱼姬（荒川）阵容，正常保留50金币，升至8阶再刷新；低于30血不留本金。",
     "story_skip": (
         "自动识别并处理剧情跳过、对话气泡、挑战、"
         "战斗准备和战斗奖励。每帧最多点击一个最高优先级目标。"
@@ -53,10 +49,6 @@ TOOL_DESCRIPTIONS = {
         "发现商品后随机点击第一行并购买。每次刷新前随机等待 5–6 秒。"
     ),
 }
-
-if not TOOL_MODULE_PATHS["baigui"].is_file():
-    for registry in (TOOL_MODULE_PATHS, TOOL_LABELS, TOOL_DESCRIPTIONS):
-        registry.pop("baigui")
 
 DEFAULT_ADB_PATH = r"D:\Program Files\Netease\MuMu\nx_main\adb.exe"
 
@@ -81,9 +73,6 @@ DEFAULT_SETTINGS = {
     "adb_port": None,
     "secret_battle_attempts": 0,
     "market_sniper_refresh_count": 0,
-    "baigui_preset_name": "六级金鱼姬",
-    "baigui_nickname": "",
-    "baigui_return_home": True,
     "wallpaper_path": "",
     "wallpaper_opacity": 0.46,
     "wallpaper_blur": 4.0,
@@ -111,9 +100,24 @@ COLORS = {
     "error_bg": "#4A1D29",
     "warning": "#F6C85F",
     "warning_bg": "#443719",
+    # 不可用/已关闭任务的图标色，以及主按钮上的文字色。
+    "disabled": "#566174",
+    "on_active": "#07111F",
 }
 
 BASE_COLORS = dict(COLORS)
+
+
+def with_alpha(color: str, alpha: str) -> str:
+    """给 #RRGGBB 颜色加上两位十六进制透明度前缀（Flet 使用 #AARRGGBB）。"""
+    return f"#{alpha}{color.lstrip('#')[-6:]}"
+
+
+def darken(color: str, amount: float) -> str:
+    """把 #RRGGBB 颜色向黑色混合 amount（0~1），用于由主题面板色派生顶栏色。"""
+    value = color.lstrip("#")[-6:]
+    channels = (int(value[index:index + 2], 16) for index in (0, 2, 4))
+    return "#" + "".join(f"{round(c * (1 - amount)):02X}" for c in channels)
 
 TASK_HIGHLIGHT_STYLES = {
     "default": {

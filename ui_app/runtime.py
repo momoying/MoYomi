@@ -256,8 +256,6 @@ class UiRuntimeMixin:
                             self._apply_tool_capture_finished(*payload)
                         elif event_type == "secret_attempts":
                             self._apply_secret_attempts(payload)
-                        elif event_type == "baigui_progress":
-                            self._apply_baigui_progress(payload)
                         elif event_type == "super_oni_progress":
                             self._apply_super_oni_progress(payload)
                         elif event_type == "super_oni_result":

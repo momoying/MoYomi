@@ -170,13 +170,7 @@ def _safe_randint(first: int, second: int, inset: int = 0) -> int:
 
 
 def _click_rect(rect: Rect, label: str) -> None:
-    left, top, right, bottom = rect
-    margin_x = max(1, (right - left) // 4)
-    margin_y = max(1, (bottom - top) // 4)
-    x = _safe_randint(left, right, margin_x)
-    y = _safe_randint(top, bottom, margin_y)
-    LOGGER.click(label, label, rect, (x, y))
-    DEVICE.click(x, y)
+    DEVICE.click_rect(rect, label=label)
 
 
 def _ensure_formation_locked() -> bool:

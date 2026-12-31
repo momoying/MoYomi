@@ -12,7 +12,7 @@ import flet as ft
 import main as controller
 from controller import state_store
 from ui_app.components import AccountCardView
-from ui_app.constants import COLORS, DEFAULT_SETTINGS
+from ui_app.constants import COLORS, DEFAULT_SETTINGS, with_alpha
 from ui_app.dashboard import AssistantDashboard
 from ui_app.pages.daily import DailyPageMixin, _task_availability, parse_one_shot_run_at
 from ui_app.settings_store import load_ui_settings
@@ -120,9 +120,9 @@ class AccountCardResultTests(unittest.TestCase):
 
         self.assertEqual(body.controls[1].width, 410)
         self.assertEqual(len(navigation.content.controls), 3)
-        self.assertEqual(navigation.bgcolor, "#E6111827")
+        self.assertEqual(navigation.bgcolor, with_alpha(COLORS["panel"], "E6"))
         self.assertEqual(
-            dashboard.nav_items["daily"].content.color,
+            dashboard.nav_items["daily"].content.controls[1].color,
             COLORS["active"],
         )
 

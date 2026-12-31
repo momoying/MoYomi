@@ -71,7 +71,7 @@ class DeviceSessionTests(TestCase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(lambda item: item[1].adb_click(100 + item[0], 200 + item[0]), enumerate(sessions)))
         commands = [call.args[0] for call in command.call_args_list]
-        self.assertEqual({(args[2], tuple(args[-2:])) for args in commands},
+        self.assertEqual({(args[2], tuple(args[6:8])) for args in commands},
                          {('127.0.0.1:16384', ('100', '200')), ('127.0.0.1:16416', ('101', '201'))})
         self.assertEqual(automation.adb_port, original[0])
         self.assertEqual(automation.config, original[1])

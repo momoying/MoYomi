@@ -273,7 +273,7 @@ def _click_match(match, click_callback, point=None, *, island_tap=None):
     if page == "map" and island_tap is not None:
         clicked = island_tap(*point)
     else:
-        clicked = DEVICE.click(*point, retry_on_failure=False)
+        clicked = DEVICE.click(*point, retry_on_failure=False, pre_delay=(page != "map"))
     if click_callback is not None:
         click_callback(template, point)
     if clicked is False:
@@ -505,7 +505,7 @@ def run(max_runs, stop_event=None, click_callback=None, *, timing_callback=None,
                     touch_callback("Minitouch 不可用，改用 ADB")
             if adb_tap is not None:
                 return adb_tap(x, y)
-            return DEVICE.click(x, y, retry_on_failure=False)
+            return DEVICE.click(x, y, retry_on_failure=False, pre_delay=False)
 
         island_tap = tap_with_fallback if using_minitouch else adb_tap
         click_match = partial(_click_match, island_tap=island_tap) if island_tap else _click_match
