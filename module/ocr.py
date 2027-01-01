@@ -29,7 +29,7 @@ def _cuda_dll_directories():
 
 
 @lru_cache(maxsize=4)
-def create_ocr(*, cpu_acceleration=False, prefer_gpu=True):
+def _create_ocr_cached(*, cpu_acceleration=False, prefer_gpu=True):
     """同一进程内按 CPU/GPU 配置复用引擎，工具模块重新加载也不会丢失。"""
     from module.logging import TaskLogger
     from module.model_paths import OCR_MODEL_DIR
@@ -73,3 +73,21 @@ def create_ocr(*, cpu_acceleration=False, prefer_gpu=True):
     engine = PaddleOCR(**options, use_gpu=False)
     logger.info('初始化', '使用CPU')
     return engine
+
+
+def create_ocr(*, cpu_acceleration=False, prefer_gpu=True):
+    """线程安全地复用本地 OCR 引擎，避免后台预热与任务线程重复初始化。"""
+    with OCR_LOCK:
+        return _create_ocr_cached(cpu_acceleration=cpu_acceleration, prefer_gpu=prefer_gpu)
+
+
+create_ocr.cache_clear = _create_ocr_cached.cache_clear
+
+
+def warmup_ocr() -> bool:
+    """静默预热默认 OCR 引擎；失败时吞掉异常，不影响界面启动。"""
+    try:
+        create_ocr()
+        return True
+    except Exception:
+        return False

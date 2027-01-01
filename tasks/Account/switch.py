@@ -61,6 +61,7 @@ ACCOUNT_STATUS_PATH = PROJECT_ROOT / "config" / "account_status.json"
 # 黄色“常用”标签从 x≈830 开始，只截取其左侧的邮箱文字。
 
 OCR_MIN_CONFIDENCE = 0.60
+OCR_FAST_MIN_CONFIDENCE = 0.85
 OCR_SCALE = 3
 ACCOUNT_ROW_HEIGHT = 110
 PAGE_WAIT_SECONDS = 20.0
@@ -194,9 +195,9 @@ def _wait_and_click(name: str, label: str, timeout: float) -> bool:
 
 
 def _normalize_account(text: str) -> str:
-    """清理 OCR 噪声，优先提取邮箱，并修正常见的 c0m 误识别。"""
+    """清理 OCR 噪声，优先提取邮箱或手机号（统一归一化为 137****3080），并修正常见的 c0m 误识别。"""
     normalized = re.sub(r"\s+", "", text).strip().lower()
-    normalized = normalized.translate(str.maketrans({"＠": "@", "。": ".", "，": "."}))
+    normalized = normalized.translate(str.maketrans({"＠": "@", "。": ".", "，": ".", "＊": "*"}))
     email_match = re.search(
         r"[a-z0-9][a-z0-9._%+\-]*@[a-z0-9.\-]+\.[a-z0-9]{2,}",
         normalized,
@@ -205,8 +206,30 @@ def _normalize_account(text: str) -> str:
     if email_match is not None:
         # “常用”可能被识别成“吊用/调用”；邮箱提取会自然丢弃这些中文尾缀。
         normalized = email_match.group(0)
-    normalized = re.sub(r"\.c0m$", ".com", normalized, flags=re.IGNORECASE)
-    return normalized
+        return re.sub(r"\.c0m$", ".com", normalized, flags=re.IGNORECASE)
+    phone_match = re.search(
+        r"(?<!\d)(1\d{2})(?:\d{4}|\*{2,6})(\d{4})(?!\d)",
+        normalized,
+    )
+    if phone_match is not None:
+        return f"{phone_match.group(1)}****{phone_match.group(2)}"
+    return re.sub(r"\.c0m$", ".com", normalized, flags=re.IGNORECASE)
+
+
+def _is_phone_account(name: str) -> bool:
+    """判断标准化后是否为脱敏手机号格式（如 137****3080）。"""
+    return re.fullmatch(r"1\d{2}\*{4}\d{4}", _normalize_account(name)) is not None
+
+
+def _flag_template_for(target: Optional[str]) -> str:
+    """根据目标账号类型选择对应的列表图标模板。"""
+    return "phone_flag" if target and _is_phone_account(target) else "count_flag"
+
+
+def _is_at_list_bottom(frame) -> bool:
+    """通过底部固定栏的「添加新账号」判断是否已滑到账号列表底部。"""
+    _, rect = _match(frame, "add_account")
+    return rect is not None
 
 
 def _load_account_allowlist() -> dict[str, str]:
@@ -237,11 +260,11 @@ def _rect_iou(first: Rect, second: Rect) -> float:
     return intersection / float(first_area + second_area - intersection)
 
 
-def _find_count_flags(frame) -> list[Rect]:
-    """模板匹配所有 count_flag，并用 NMS 合并同一图标的重复命中。"""
+def _find_count_flags(frame, template_name: str = "count_flag") -> list[Rect]:
+    """模板匹配所有指定账号图标，并用 NMS 合并同一图标的重复命中。"""
     x1, y1, x2, y2 = COUNT_FLAG_SEARCH_REGION
     crop = frame[y1:y2, x1:x2]
-    template = cv2.imread(TEMPLATES["count_flag"])
+    template = cv2.imread(TEMPLATES[template_name])
     if crop.size == 0 or template is None:
         return []
 
@@ -272,7 +295,7 @@ def _find_count_flags(frame) -> list[Rect]:
         local_y = rect[1] - y1
         LOGGER.match(
             "账号列表",
-            "count_flag",
+            template_name,
             float(scores[local_y, local_x]),
             COUNT_FLAG_THRESHOLD,
             rect,
@@ -281,8 +304,35 @@ def _find_count_flags(frame) -> list[Rect]:
     return selected
 
 
+def _tight_text_crop(crop):
+    """裁掉白边，只保留账号文字外接框（附带小边距），供 det=False 直接识别。"""
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    ys, xs = np.where(gray < 180)
+    if xs.size == 0:
+        return None
+    y1 = max(0, int(ys.min()) - 4)
+    y2 = min(crop.shape[0], int(ys.max()) + 5)
+    x1 = max(0, int(xs.min()) - 6)
+    x2 = min(crop.shape[1], int(xs.max()) + 7)
+    return crop[y1:y2, x1:x2]
+
+
+def _parse_rec_only_result(result) -> tuple[str, float]:
+    """解析 PaddleOCR det=False 的输出 [[(text, confidence)]]。"""
+    try:
+        first_line = result[0][0]
+        text, confidence = first_line[0], first_line[1]
+        return str(text), float(confidence)
+    except (TypeError, ValueError, IndexError):
+        return "", 0.0
+
+
 def _ocr_text_band(frame, rect: Rect) -> tuple[str, float]:
-    """只 OCR 单个 count_flag 同一水平带右侧的账号名。"""
+    """只 OCR 单个账号图标同一水平带右侧的账号名。
+
+    优先紧裁白边并跳过文本检测模型（det=False）；置信度不足或结果不像邮箱/手机号时
+    自动回退到 1x det=True 兜底，兼顾速度与准确率。
+    """
     flag_left, flag_top, flag_right, _ = rect
     del flag_left
     _, _, list_right, _ = ACCOUNT_LIST_REGION
@@ -296,14 +346,20 @@ def _ocr_text_band(frame, rect: Rect) -> tuple[str, float]:
     if crop.size == 0:
         return "", 0.0
 
-    enlarged = cv2.resize(
-        crop,
-        None,
-        fx=OCR_SCALE,
-        fy=OCR_SCALE,
-        interpolation=cv2.INTER_CUBIC,
-    )
-    result = _get_ocr_engine().ocr(enlarged, cls=False)
+    tight = _tight_text_crop(crop)
+    if tight is None:
+        return "", 0.0
+
+    engine = _get_ocr_engine()
+    fast_result = engine.ocr(tight, det=False, cls=False)
+    fast_text, fast_confidence = _parse_rec_only_result(fast_result)
+    fast_normalized = _normalize_account(fast_text)
+    if fast_confidence >= OCR_FAST_MIN_CONFIDENCE and (
+        "@" in fast_normalized or _is_phone_account(fast_normalized)
+    ):
+        return fast_text, fast_confidence
+
+    result = engine.ocr(crop, cls=False)
     if not result or not result[0]:
         return "", 0.0
 
@@ -314,8 +370,8 @@ def _ocr_text_band(frame, rect: Rect) -> tuple[str, float]:
             box, (text, confidence) = line
             left = min(point[0] for point in box)
             center_y = sum(point[1] for point in box) / len(box)
-            # crop 已限定在 count_flag 的账号名水平带内，再排除贴近底部的说明文字。
-            if center_y > enlarged.shape[0] * 0.82:
+            # crop 已限定在账号图标水平带内，再排除贴近底部的说明文字。
+            if center_y > crop.shape[0] * 0.82:
                 continue
             if float(confidence) < OCR_MIN_CONFIDENCE:
                 continue
@@ -331,9 +387,13 @@ def _ocr_text_band(frame, rect: Rect) -> tuple[str, float]:
     return raw_text, min(confidences)
 
 
-def recognize_account_entries(frame) -> tuple[list[AccountEntry], list[Rect]]:
-    """识别所有带 count_flag 的账号，并生成整行白框点击范围。"""
-    flags = _find_count_flags(frame)
+def recognize_account_entries(
+    frame,
+    *,
+    flag_template: str = "count_flag",
+) -> tuple[list[AccountEntry], list[Rect]]:
+    """识别所有带指定图标标记的账号，并生成整行白框点击范围。"""
+    flags = _find_count_flags(frame, template_name=flag_template)
     entries: list[AccountEntry] = []
     list_left, list_top, list_right, list_bottom = ACCOUNT_LIST_REGION
 
@@ -513,9 +573,13 @@ def scan_account_list(
 
 
 def find_account_in_list(target_account: str, initial_frame=None) -> AccountScanResult:
-    """在已打开的账号列表中定向寻找白名单账号。"""
+    """在已打开的账号列表中定向寻找白名单账号。
+
+    跳过无关账号（不做黑名单）；遇到「添加新账号」并在当页未命中时立即报错触底。
+    """
     allowlist = _load_account_allowlist()
     target = _normalize_account(target_account)
+    flag_template = _flag_template_for(target)
     seen: set[str] = set()
     previous_signature: Optional[tuple[str, ...]] = None
     repeated_pages = 0
@@ -531,30 +595,35 @@ def find_account_in_list(target_account: str, initial_frame=None) -> AccountScan
         if frame is None:
             continue
 
-        entries, flags = recognize_account_entries(frame)
-        print("本页识别账号:", [entry.name for entry in entries])
-        if not flags:
+        if _login_button_visible(frame):
             return AccountScanResult("account_list_not_found", None, tuple(sorted(seen)))
+
+        at_bottom = _is_at_list_bottom(frame)
+        entries, flags = recognize_account_entries(frame, flag_template=flag_template)
+        print("本页识别账号:", [entry.name for entry in entries])
         if len(entries) != len(flags):
-            print(f"[ERROR] 检测到 {len(flags)} 个账号白框，但仅识别出 {len(entries)} 个账号名")
-            return AccountScanResult("ocr_incomplete", None, tuple(sorted(seen)))
+            print(f"[WARN] 检测到 {len(flags)} 个账号图标，但仅识别出 {len(entries)} 个账号名，继续查找")
 
         for entry in entries:
-            if entry.name not in allowlist:
-                print(f"[ERROR] 识别到名单外账号: {entry.name}（原始 OCR: {entry.raw_name}）")
-                return AccountScanResult("invalid_account", entry, tuple(sorted(seen)))
             if entry.name == target:
                 print(f"找到目标账号: {allowlist[target]}")
                 return AccountScanResult("target_account", entry, tuple(sorted(seen)))
 
         signature = tuple(entry.name for entry in entries)
-        if signature == previous_signature:
-            repeated_pages += 1
+        if signature:
+            if signature == previous_signature:
+                repeated_pages += 1
+            else:
+                repeated_pages = 0
+                previous_signature = signature
+            seen.update(signature)
         else:
             repeated_pages = 0
-            previous_signature = signature
-        seen.update(signature)
+            previous_signature = None
 
+        if at_bottom:
+            print(f"[ERROR] 已滑到账号列表底部（「添加新账号」），未找到目标账号: {target_account}")
+            return AccountScanResult("target_not_found", None, tuple(sorted(seen)))
         if repeated_pages >= 2:
             return AccountScanResult("end_of_list", None, tuple(sorted(seen)))
         if page_index >= ACCOUNT_LIST_MAX_SWIPES:
@@ -634,7 +703,10 @@ def select_account(target_account: str, exit_current: bool = False) -> Optional[
     frame = _take_frame()
     if frame is None:
         return None
-    current_entries, current_flags = recognize_account_entries(frame)
+    current_entries, current_flags = recognize_account_entries(
+        frame,
+        flag_template=_flag_template_for(target),
+    )
     if len(current_flags) == 1 and len(current_entries) == 1:
         current = current_entries[0]
         if current.name == target:

@@ -111,7 +111,7 @@ class AccountSignTests(unittest.TestCase):
                 sign, "_match",
                 side_effect=lambda frame, name: (1.0, rect) if name == "login" else (0.49, None),
             ))
-            stack.enter_context(patch.object(sign.time, "monotonic", side_effect=[0, 0, 1, 6]))
+            stack.enter_context(patch.object(sign.time, "monotonic", side_effect=[0, 0, 1, 3.5, 6]))
             stack.enter_context(patch.object(sign.time, "sleep"))
             click = stack.enter_context(patch.object(sign, "_click_region"))
             report = stack.enter_context(patch.object(sign, "_report_timeout"))
@@ -120,6 +120,38 @@ class AccountSignTests(unittest.TestCase):
             self.assertEqual(click.call_count, 2)
             report.assert_called_once_with("wait_ios", frame)
             self.assertIn("当前帧 IOS 分数 0.490", log.call_args_list[0].args[0])
+
+    def test_login_cooldown_prevents_second_click_while_slow_emulator_opens_system_popup(self):
+        login_rect = (407, 418, 885, 474)
+        ios_rect = (540, 350, 608, 411)
+        frames = [object(), object(), object(), object()]
+        index = {"value": 0}
+
+        def take_frame():
+            current = frames[index["value"]]
+            index["value"] += 1
+            return current
+
+        def match(frame, name):
+            if frame is frames[3] and name == "ios":
+                return (0.99, ios_rect)
+            if name == "login":
+                return (1.0, login_rect)
+            return (0.20, None)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sign, "_take_frame", side_effect=take_frame))
+            stack.enter_context(patch.object(sign, "_match", side_effect=match))
+            stack.enter_context(patch.object(sign.time, "monotonic", side_effect=[0, 0, 1.0, 2.0, 2.5]))
+            sleep = stack.enter_context(patch.object(sign.time, "sleep"))
+            click = stack.enter_context(patch.object(sign, "_click_region"))
+            stack.enter_context(patch.object(sign, "print"))
+            self.assertTrue(sign._wait_and_select_system("ios", 5.0))
+            self.assertEqual(
+                [call.args[1] for call in click.call_args_list],
+                ["登录", "IOS 系统"],
+            )
+            self.assertEqual(sleep.call_args_list[0].args, (sign.SCREENSHOT_INTERVAL,))
 
     def test_enter_game_ocr_accepts_split_text_and_rejects_low_confidence(self):
         cases = (

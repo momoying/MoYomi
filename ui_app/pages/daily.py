@@ -944,7 +944,7 @@ class DailyPageMixin:
 
 
     def open_task_options_dialog(self, _event: Any = None) -> None:
-        self.page.show_dialog(self.task_options_dialog)
+        self._show_dialog_safe(self.task_options_dialog)
 
 
     def close_task_options_dialog(self, _event: Any = None) -> None:
@@ -971,7 +971,7 @@ class DailyPageMixin:
         self.schedule_minute_field.value = draft.strftime("%M")
         self.cancel_schedule_button.visible = self._scheduled_run_at is not None
         self._refresh_schedule_preview(now)
-        self.page.show_dialog(self.schedule_dialog)
+        self._show_dialog_safe(self.schedule_dialog)
 
 
     def close_schedule_dialog(self, _event: Any = None) -> None:

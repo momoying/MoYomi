@@ -61,6 +61,7 @@ OCR_MIN_CONFIDENCE = 0.60
 OCR_SCALE = 3
 LOGIN_STEP_WAIT_SECONDS = 30.0
 LOGIN_ACTION_DELAY_SECONDS = 1.0
+LOGIN_RETRY_COOLDOWN_SECONDS = 3.0
 PHONE_BIND_WAIT_SECONDS = 15.0
 ENTER_GAME_RETRY_SECONDS = 3.0
 ENTER_GAME_DISAPPEAR_CONFIRM_FRAMES = 2
@@ -215,10 +216,11 @@ def _wait_and_select_system(system_name: str, timeout: float) -> bool:
     best_system_score: Optional[float] = None
     best_other_system_score: Optional[float] = None
     login_clicks = 0
+    last_login_click_at: Optional[float] = None
     system_label = "IOS" if system_name == "ios" else "Android"
     other_system = "android" if system_name == "ios" else "ios"
 
-    while time.monotonic() < deadline:
+    while (now := time.monotonic()) < deadline:
         frame = _take_frame()
         if frame is None:
             continue
@@ -250,16 +252,21 @@ def _wait_and_select_system(system_name: str, timeout: float) -> bool:
         ):
             best_login_score = login_score
         if login_rect is not None:
-            print(
-                f"识别到登录按钮，匹配分数 {login_score:.3f}；"
-                f"当前帧 {system_label} 分数 {_score_text(system_score)}，"
-                f"{other_system} 分数 {_score_text(other_score)}"
-            )
-            if login_clicks:
-                print("[WARN] 系统选择尚未出现，按当前帧识别结果再次点击登录")
-            _click_region(login_rect, "登录")
-            login_clicks += 1
-            time.sleep(LOGIN_ACTION_DELAY_SECONDS)
+            if (
+                last_login_click_at is None
+                or now - last_login_click_at >= LOGIN_RETRY_COOLDOWN_SECONDS
+            ):
+                print(
+                    f"识别到登录按钮，匹配分数 {login_score:.3f}；"
+                    f"当前帧 {system_label} 分数 {_score_text(system_score)}，"
+                    f"{other_system} 分数 {_score_text(other_score)}"
+                )
+                if login_clicks:
+                    print("[WARN] 系统选择尚未出现，按当前帧识别结果再次点击登录")
+                _click_region(login_rect, "登录")
+                last_login_click_at = now
+                login_clicks += 1
+            time.sleep(SCREENSHOT_INTERVAL)
 
     print(
         f"[ERROR] {timeout:.0f} 秒内未进入{system_label}系统选择，"

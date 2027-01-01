@@ -35,6 +35,25 @@ from ui_app.components import *
 _UI_SETTINGS_LOCK = threading.Lock()
 
 
+def _format_bytes(size: int) -> str:
+    value = float(max(0, size))
+    if value < 1024:
+        return f"{int(value)} B"
+    if value < 1024 * 1024:
+        return f"{value / 1024:.1f} KB"
+    return f"{value / (1024 * 1024):.2f} MB"
+
+
+def _format_speed(bps: float) -> str:
+    if bps <= 0:
+        return ""
+    if bps < 1024:
+        return f"{int(bps)} B/s"
+    if bps < 1024 * 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{bps / (1024 * 1024):.2f} MB/s"
+
+
 class SettingsPageMixin:
     GLOBAL_NUMBERS = {
         "screenshot_interval": (float, 0.1, 10),
@@ -273,6 +292,8 @@ class SettingsPageMixin:
 
 
     async def _check_for_updates(self, *, silent: bool) -> None:
+        if silent and updater.is_git_checkout():
+            return
         if self.update_check_button.disabled:
             return
         self.update_check_button.disabled = True
@@ -301,15 +322,7 @@ class SettingsPageMixin:
                 self.update_status.color = COLORS["active"]
                 self.update_notice.content = f"检测到新版本 v{release.version} · 点击查看"
                 self.update_notice.visible = True
-                self.update_dialog_title.value = f"发现新版本 {release.version}"
-                notes = release.notes or "本次 Release 未填写更新说明。"
-                if len(notes) > 2000:
-                    notes = notes[:2000].rstrip() + "\n…"
-                self.update_dialog_notes.value = notes
-                self.update_dialog_message.value = ""
-                self.update_dialog_message.color = COLORS["muted"]
-                self.update_progress.visible = False
-                self.update_install_button.disabled = False
+                self._reset_update_dialog_state(release)
                 if not silent:
                     self.show_available_update()
         finally:
@@ -317,13 +330,131 @@ class SettingsPageMixin:
             self._safe_update()
 
 
+    def _reset_update_dialog_state(self, release: updater.ReleaseInfo) -> None:
+        """将更新弹窗重置为待下载状态，兼容精简测试桩对象。"""
+        self.update_dialog_title.value = "发现新版本"
+        badge = getattr(self, "update_dialog_version_badge", None)
+        if badge is not None:
+            badge.value = f"v{release.version}"
+        self.update_dialog_notes.value = (
+            "更新完成后会自动重启，账号记录与配置会保留；详细说明可点击「打开发布页」查看。"
+        )
+        self.update_dialog_message.value = ""
+        self.update_dialog_message.color = COLORS["muted"]
+        self.update_progress.visible = False
+        if hasattr(self.update_progress, "value"):
+            self.update_progress.value = None
+        panel = getattr(self, "update_progress_panel", None)
+        if panel is not None:
+            panel.visible = False
+        for attr in ("update_progress_percent", "update_progress_bytes", "update_progress_speed"):
+            control = getattr(self, attr, None)
+            if control is not None:
+                control.value = ""
+        close_button = getattr(self, "update_close_button", None)
+        if close_button is not None:
+            close_button.visible = True
+            close_button.disabled = False
+        cancel_button = getattr(self, "update_cancel_button", None)
+        if cancel_button is not None:
+            cancel_button.visible = False
+            cancel_button.disabled = False
+        self.update_install_button.disabled = False
+
+
+    def _apply_update_progress(self, progress: updater.DownloadProgress) -> None:
+        """在 UI 事件循环中刷新下载阶段、进度条、大小与网速。"""
+        stage_labels = {
+            "downloading_ota": "正在下载增量更新包…",
+            "downloading_full": "正在下载完整更新包…",
+            "downloading_full_fallback": "增量包不可用，正在下载完整更新包…",
+            "validating": "正在校验更新包…",
+            "launching": "正在准备重启安装…",
+        }
+        panel = getattr(self, "update_progress_panel", None)
+        if panel is not None:
+            panel.visible = True
+        self.update_progress.visible = True
+        self.update_dialog_message.value = stage_labels.get(progress.stage, "正在准备更新…")
+        self.update_dialog_message.color = COLORS["text"]
+
+        percent_control = getattr(self, "update_progress_percent", None)
+        bytes_control = getattr(self, "update_progress_bytes", None)
+        speed_control = getattr(self, "update_progress_speed", None)
+        cancel_button = getattr(self, "update_cancel_button", None)
+
+        if progress.stage in {"validating", "launching"}:
+            self.update_progress.value = 1.0 if progress.stage == "launching" else None
+            if percent_control is not None:
+                percent_control.value = "100%"
+            if bytes_control is not None and progress.total:
+                bytes_control.value = f"{_format_bytes(progress.total)} / {_format_bytes(progress.total)}"
+            if speed_control is not None:
+                speed_control.value = ""
+            if cancel_button is not None:
+                cancel_button.disabled = True
+            return
+
+        if progress.total and progress.total > 0:
+            ratio = min(1.0, max(0.0, progress.downloaded / progress.total))
+            self.update_progress.value = ratio
+            if percent_control is not None:
+                percent_control.value = f"{int(ratio * 100)}%"
+            if bytes_control is not None:
+                bytes_control.value = (
+                    f"{_format_bytes(progress.downloaded)} / {_format_bytes(progress.total)}"
+                )
+        else:
+            self.update_progress.value = None
+            if percent_control is not None:
+                percent_control.value = ""
+            if bytes_control is not None:
+                bytes_control.value = f"已下载 {_format_bytes(progress.downloaded)}"
+        if speed_control is not None:
+            speed_control.value = _format_speed(progress.speed_bps)
+
+
+    def _restore_update_buttons(self) -> None:
+        self._update_downloading = False
+        self._update_cancel_event = None
+        panel = getattr(self, "update_progress_panel", None)
+        if panel is not None:
+            panel.visible = False
+        self.update_progress.visible = False
+        if hasattr(self.update_progress, "value"):
+            self.update_progress.value = None
+        close_button = getattr(self, "update_close_button", None)
+        if close_button is not None:
+            close_button.visible = True
+            close_button.disabled = False
+        cancel_button = getattr(self, "update_cancel_button", None)
+        if cancel_button is not None:
+            cancel_button.visible = False
+            cancel_button.disabled = False
+        self.update_install_button.disabled = False
+
+
+    def cancel_available_update(self, _event: Any = None) -> None:
+        cancel_event = getattr(self, "_update_cancel_event", None)
+        if cancel_event is not None:
+            cancel_event.set()
+        cancel_button = getattr(self, "update_cancel_button", None)
+        if cancel_button is not None:
+            cancel_button.disabled = True
+        self.update_dialog_message.value = "正在取消下载…"
+        self.update_dialog_message.color = COLORS["muted"]
+        self._safe_update()
+
+
     def close_update_dialog(self, _event: Any = None) -> None:
+        if getattr(self, "_update_downloading", False):
+            return
         self.page.pop_dialog()
 
 
     def show_available_update(self, _event: Any = None) -> None:
         if self.available_update is not None:
-            self.page.show_dialog(self.update_dialog)
+            self._show_dialog_safe(self.update_dialog)
 
 
     async def open_release_page(self, _event: Any = None) -> None:
@@ -333,37 +464,83 @@ class SettingsPageMixin:
 
     async def install_available_update(self, _event: Any = None) -> None:
         release = self.available_update
-        if release is None:
+        if release is None or getattr(self, "_update_downloading", False):
             return
         if self.running or self.tool_running:
             self.update_dialog_message.value = "请先停止正在运行的任务或小工具"
             self.update_dialog_message.color = COLORS["warning"]
             self._safe_update()
             return
+        if updater.is_git_checkout():
+            self.update_dialog_message.value = (
+                "当前为 Git 开发目录，已阻止自动更新以免覆盖本地源码；请使用 git pull 更新。"
+            )
+            self.update_dialog_message.color = COLORS["warning"]
+            self._safe_update()
+            return
 
+        cancel_event = threading.Event()
+        self._update_cancel_event = cancel_event
+        self._update_downloading = True
         self.update_install_button.disabled = True
+        close_button = getattr(self, "update_close_button", None)
+        if close_button is not None:
+            close_button.visible = False
+        cancel_button = getattr(self, "update_cancel_button", None)
+        if cancel_button is not None:
+            cancel_button.visible = True
+            cancel_button.disabled = False
+        panel = getattr(self, "update_progress_panel", None)
+        if panel is not None:
+            panel.visible = True
         self.update_progress.visible = True
-        self.update_dialog_message.value = "正在下载并验证更新…"
-        self.update_dialog_message.color = COLORS["muted"]
+        if hasattr(self.update_progress, "value"):
+            self.update_progress.value = None
+        for attr in ("update_progress_percent", "update_progress_bytes", "update_progress_speed"):
+            control = getattr(self, attr, None)
+            if control is not None:
+                control.value = ""
+        self.update_dialog_message.value = "正在连接 GitHub…"
+        self.update_dialog_message.color = COLORS["text"]
         self._safe_update()
+
+        def on_progress(progress: updater.DownloadProgress) -> None:
+            ui_queue = getattr(self, "ui_queue", None)
+            if ui_queue is not None:
+                ui_queue.put(("update_progress", progress))
+
         prepared: Optional[updater.PreparedUpdate] = None
         try:
-            prepared = await asyncio.to_thread(updater.download_release, release)
+            prepared = await asyncio.to_thread(
+                updater.download_release,
+                release,
+                progress_callback=on_progress,
+                cancel_event=cancel_event,
+            )
             if self.running or self.tool_running:
                 raise updater.UpdateError("任务已经启动，本次更新已取消")
             updater.launch_installer(prepared, release)
+        except updater.UpdateCancelledError:
+            self._restore_update_buttons()
+            self.update_dialog_message.value = "已取消本次更新"
+            self.update_dialog_message.color = COLORS["muted"]
+            self._safe_update()
+            return
         except Exception as exc:
             if prepared is not None:
                 shutil.rmtree(prepared.temporary_dir, ignore_errors=True)
-            self.update_progress.visible = False
-            self.update_install_button.disabled = False
+            self._restore_update_buttons()
             self.update_dialog_message.value = f"更新准备失败：{exc}"
             self.update_dialog_message.color = COLORS["error"]
             self._safe_update()
             return
 
+        # 必须先解除 prevent_close 并直接 destroy，否则 close() 只会异步触发事件，os._exit 会让旧窗口僵死。
         try:
-            await self.page.window.close()
+            self.page.window.prevent_close = False
+            await asyncio.wait_for(self.page.window.destroy(), timeout=2.0)
+        except Exception:
+            pass
         finally:
             os._exit(0)
 

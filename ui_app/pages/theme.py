@@ -103,6 +103,7 @@ class ThemePageMixin:
         if not palette:
             return
         COLORS["active"] = str(palette.get("primary", DEFAULT_ACCENT))
+        COLORS["active_bg"] = with_alpha(COLORS["active"], "28")
         COLORS["panel"] = str(palette.get("surface", COLORS["panel"]))
         COLORS["panel_alt"] = str(
             palette.get("surface_variant", COLORS["panel_alt"])
@@ -119,6 +120,10 @@ class ThemePageMixin:
         self.serverchan_enabled.active_color = COLORS["active"]
         self.start_button.bgcolor = COLORS["active"]
         self.tool_start_button.bgcolor = COLORS["active"]
+        if hasattr(self, "update_progress"):
+            self.update_progress.color = COLORS["active"]
+        if hasattr(self, "update_dialog"):
+            self.update_dialog.bgcolor = COLORS["panel"]
         self._apply_navigation_style()
         self._apply_settings_navigation_style()
 
@@ -136,6 +141,10 @@ class ThemePageMixin:
         self.serverchan_enabled.active_color = COLORS["active"]
         self.start_button.bgcolor = COLORS["active"]
         self.tool_start_button.bgcolor = COLORS["active"]
+        if hasattr(self, "update_progress"):
+            self.update_progress.color = COLORS["active"]
+        if hasattr(self, "update_dialog"):
+            self.update_dialog.bgcolor = COLORS["panel"]
 
 
     def _rebuild_theme_layout(self) -> None:

@@ -143,6 +143,22 @@ class SwitchAssets(TaskAssets):
         name='count_flag',
     )
 
+    # 手机号账号列表标记
+    I_PHONE_FLAG = ImageAsset(
+        file=RES_DIR / "phone_flag.png",
+        region=None,
+        threshold=0.82,
+        name='phone_flag',
+    )
+
+    # 账号列表底部“添加新账号”栏（出现表示已滑到底部）
+    I_ADD_ACCOUNT = ImageAsset(
+        file=RES_DIR / "add_account.png",
+        region=((380, 520), (660, 620)),
+        threshold=0.80,
+        name='add_account',
+    )
+
     # 庭院头像点击区域
     C_AVATAR_CLICK = ClickAsset(area=(42, 42, 68, 72), name='avatar_click_region')
 

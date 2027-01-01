@@ -27,6 +27,8 @@ UPDATE_STATE_PATH = PROJECT_ROOT / "config" / "update_state.json"
 VERSION_METADATA_PATH = PROJECT_ROOT / ".moyomi-version.json"
 REQUEST_TIMEOUT_SECONDS = 8
 MAX_ARCHIVE_BYTES = 500 * 1024 * 1024
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
+PROGRESS_REPORT_INTERVAL_SECONDS = 0.1
 _VERSION_PATTERN = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _ALLOWED_DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com"}
 _PROTECTED_ROOTS = {
@@ -58,8 +60,25 @@ APP_VERSION = _installed_version()
 APP_VERSION_LABEL = "开发版" if APP_VERSION == "0.0.0" else APP_VERSION
 
 
+def is_git_checkout(root: Path = PROJECT_ROOT) -> bool:
+    """判断当前程序目录是否为 Git 开发仓库（存在 .git 目录或文件）。"""
+    return (root / ".git").exists()
+
+
 class UpdateError(RuntimeError):
     """Raised when an update cannot be checked, prepared, or installed."""
+
+
+class UpdateCancelledError(UpdateError):
+    """Raised when the user cancels an in-progress update download."""
+
+
+@dataclass(frozen=True)
+class DownloadProgress:
+    stage: str
+    downloaded: int = 0
+    total: Optional[int] = None
+    speed_bps: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -166,18 +185,69 @@ def _validate_download_url(url: str) -> None:
         raise UpdateError("Release 下载地址不是受信任的 GitHub HTTPS 地址")
 
 
-def _read_limited(response: Any, limit: int, label: str) -> bytes:
-    length = response.headers.get("Content-Length") if hasattr(response, "headers") else None
-    if length and int(length) > limit:
-        raise UpdateError(f"{label}超过大小限制")
+def _read_limited(
+    response: Any,
+    limit: int,
+    label: str,
+    *,
+    stage: str = "",
+    progress_callback: Optional[Callable[[DownloadProgress], None]] = None,
+    cancel_event: Any = None,
+) -> bytes:
+    raw_length = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+    total: Optional[int] = None
+    if raw_length is not None:
+        try:
+            parsed_length = int(raw_length)
+        except (TypeError, ValueError):
+            parsed_length = 0
+        if parsed_length > limit:
+            raise UpdateError(f"{label}超过大小限制")
+        if parsed_length > 0:
+            total = parsed_length
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise UpdateCancelledError("已取消下载更新")
+    if progress_callback is not None:
+        progress_callback(DownloadProgress(stage=stage, downloaded=0, total=total, speed_bps=0.0))
+
     chunks = bytearray()
+    started_at = time.monotonic()
+    last_reported_at = started_at
     while True:
-        chunk = response.read(min(1024 * 1024, limit + 1 - len(chunks)))
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("已取消下载更新")
+        chunk = response.read(min(DOWNLOAD_CHUNK_BYTES, limit + 1 - len(chunks)))
         if not chunk:
             break
         chunks.extend(chunk)
         if len(chunks) > limit:
             raise UpdateError(f"{label}超过大小限制")
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("已取消下载更新")
+        if progress_callback is not None:
+            now = time.monotonic()
+            if now - last_reported_at >= PROGRESS_REPORT_INTERVAL_SECONDS:
+                elapsed = max(now - started_at, 1e-3)
+                progress_callback(
+                    DownloadProgress(
+                        stage=stage,
+                        downloaded=len(chunks),
+                        total=total,
+                        speed_bps=len(chunks) / elapsed,
+                    )
+                )
+                last_reported_at = now
+    if progress_callback is not None:
+        elapsed = max(time.monotonic() - started_at, 1e-3)
+        progress_callback(
+            DownloadProgress(
+                stage=stage,
+                downloaded=len(chunks),
+                total=total,
+                speed_bps=len(chunks) / elapsed,
+            )
+        )
     return bytes(chunks)
 
 
@@ -311,18 +381,37 @@ def download_release(
     *,
     opener: Callable[..., Any] = urllib.request.urlopen,
     root: Path = PROJECT_ROOT,
+    progress_callback: Optional[Callable[[DownloadProgress], None]] = None,
+    cancel_event: Any = None,
 ) -> PreparedUpdate:
+    def _notify(stage: str, downloaded: int = 0, total: Optional[int] = None, speed_bps: float = 0.0) -> None:
+        if progress_callback is not None:
+            progress_callback(
+                DownloadProgress(stage=stage, downloaded=downloaded, total=total, speed_bps=speed_bps)
+            )
+
     temporary_dir = Path(tempfile.mkdtemp(prefix="moyomi-update-"))
     archive_path = temporary_dir / f"MoYomi-{release.version}.zip"
+    ota_failed = False
     try:
         if release.ota_url:
+            if cancel_event is not None and cancel_event.is_set():
+                raise UpdateCancelledError("已取消下载更新")
             try:
                 _validate_download_url(release.ota_url)
                 with opener(_request(release.ota_url), timeout=REQUEST_TIMEOUT_SECONDS) as response:
                     final_url = response.geturl() if hasattr(response, "geturl") else release.ota_url
                     _validate_download_url(final_url)
-                    archive_bytes = _read_limited(response, MAX_ARCHIVE_BYTES, "增量更新包")
+                    archive_bytes = _read_limited(
+                        response,
+                        MAX_ARCHIVE_BYTES,
+                        "增量更新包",
+                        stage="downloading_ota",
+                        progress_callback=progress_callback,
+                        cancel_event=cancel_event,
+                    )
                 archive_path.write_bytes(archive_bytes)
+                _notify("validating", downloaded=len(archive_bytes), total=len(archive_bytes))
                 changed_files = validate_archive(archive_path)
                 with zipfile.ZipFile(archive_path) as archive:
                     metadata = _read_patch_metadata(archive)
@@ -335,24 +424,41 @@ def download_release(
                 ):
                     raise UpdateError("增量更新包版本不匹配")
                 _validate_incremental_base(metadata, root)
+                _notify("launching", downloaded=len(archive_bytes), total=len(archive_bytes))
                 return PreparedUpdate(
                     archive_path=archive_path,
                     temporary_dir=temporary_dir,
                     incremental=True,
                     changed_files=len(changed_files),
                 )
+            except UpdateCancelledError:
+                archive_path.unlink(missing_ok=True)
+                raise
             except Exception:
+                ota_failed = True
                 archive_path.unlink(missing_ok=True)
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("已取消下载更新")
         _validate_download_url(release.full_url)
+        full_stage = "downloading_full_fallback" if ota_failed else "downloading_full"
         with opener(_request(release.full_url), timeout=REQUEST_TIMEOUT_SECONDS) as response:
             final_url = response.geturl() if hasattr(response, "geturl") else release.full_url
             _validate_download_url(final_url)
-            archive_bytes = _read_limited(response, MAX_ARCHIVE_BYTES, "完整更新包")
+            archive_bytes = _read_limited(
+                response,
+                MAX_ARCHIVE_BYTES,
+                "完整更新包",
+                stage=full_stage,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
         archive_path.write_bytes(archive_bytes)
+        _notify("validating", downloaded=len(archive_bytes), total=len(archive_bytes))
         changed_files = len(validate_archive(archive_path))
         if _read_archive_version(archive_path) != release.version:
             raise UpdateError("完整更新包版本与 Release 标签不匹配")
+        _notify("launching", downloaded=len(archive_bytes), total=len(archive_bytes))
         return PreparedUpdate(
             archive_path=archive_path,
             temporary_dir=temporary_dir,

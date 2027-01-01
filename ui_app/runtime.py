@@ -46,6 +46,21 @@ class UiRuntimeMixin:
             self._report_ui_exception("刷新页面", exc)
 
 
+    def _show_dialog_safe(self, dialog: Any) -> None:
+        """幂等打开弹窗，避免快速连点或关闭回调未完成时触发 Flet 的 Dialog is already opened。"""
+        dialogs = getattr(getattr(self.page, "_dialogs", None), "controls", None)
+        if dialogs is not None and dialog in dialogs:
+            if not getattr(dialog, "open", False):
+                dialog.open = True
+                self._safe_update()
+            return
+        try:
+            self.page.show_dialog(dialog)
+        except RuntimeError as exc:
+            if "already opened" not in str(exc).lower():
+                raise
+
+
     def _report_ui_exception(self, context: str, exc: BaseException) -> None:
         """将 UI 无法展示的异常回退到启动控制台，并抑制重复刷屏。"""
         signature = (context, type(exc).__name__, str(exc))
@@ -262,6 +277,8 @@ class UiRuntimeMixin:
                             self._apply_super_oni_result(payload)
                         elif event_type == "super_oni_finished":
                             self._apply_super_oni_finished(**payload)
+                        elif event_type == "update_progress":
+                            self._apply_update_progress(payload)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -285,3 +302,11 @@ class UiRuntimeMixin:
                 # 兜住循环自身的意外错误，避免日志通道永久静默。
                 self._report_ui_exception("日志刷新循环", exc)
                 await asyncio.sleep(0.1)
+
+
+    async def _startup_ocr_warmup(self) -> None:
+        """在后台线程延迟静默预热本地 OCR，避免首帧渲染和初始点击卡顿。"""
+        from module.ocr import warmup_ocr
+
+        await asyncio.sleep(2.5)
+        await asyncio.to_thread(warmup_ocr)

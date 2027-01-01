@@ -41,6 +41,7 @@ class AssistantDashboard(
         )
         if self.settings.get("monet_enabled") and saved_palette:
             COLORS["active"] = str(saved_palette.get("primary", DEFAULT_ACCENT))
+            COLORS["active_bg"] = with_alpha(COLORS["active"], "28")
             COLORS["panel"] = str(saved_palette.get("surface", COLORS["panel"]))
             COLORS["panel_alt"] = str(
                 saved_palette.get("surface_variant", COLORS["panel_alt"])
@@ -512,18 +513,29 @@ class AssistantDashboard(
         self.serverchan_status = ft.Text(size=11, color=COLORS["muted"])
         self._refresh_serverchan_status()
         self.available_update: Optional[updater.ReleaseInfo] = None
+        self._update_cancel_event: Optional[threading.Event] = None
+        self._update_downloading = False
         self.update_status = ft.Text(
             f"当前版本 {updater.APP_VERSION_LABEL}",
             size=11,
             color=COLORS["muted"],
         )
-        self.update_progress = ft.ProgressRing(
-            width=16,
-            height=16,
-            stroke_width=2,
+        self.update_progress = ft.ProgressBar(
+            value=None,
+            height=6,
+            border_radius=999,
+            color=COLORS["active"],
+            bgcolor=COLORS["border"],
             visible=False,
+        )
+        self.update_progress_percent = ft.Text(
+            "",
+            size=12,
+            weight=ft.FontWeight.W_600,
             color=COLORS["active"],
         )
+        self.update_progress_bytes = ft.Text("", size=11, color=COLORS["muted"])
+        self.update_progress_speed = ft.Text("", size=11, color=COLORS["muted"])
         self.update_check_button = ft.Button(
             content="检查更新",
             icon=ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
@@ -535,36 +547,126 @@ class AssistantDashboard(
             visible=False,
             on_click=self.show_available_update,
         )
-        self.update_dialog_title = ft.Text("发现新版本")
+        self.update_dialog_title = ft.Text(
+            "发现新版本",
+            size=19,
+            weight=ft.FontWeight.W_600,
+            color=COLORS["text"],
+        )
+        self.update_dialog_version_badge = ft.Text(
+            "",
+            size=13,
+            weight=ft.FontWeight.W_600,
+            color=COLORS["active"],
+        )
         self.update_dialog_notes = ft.Text(
+            "更新完成后会自动重启，账号记录与配置会保留；详细说明可点击「打开发布页」查看。",
             size=12,
             color=COLORS["muted"],
-            selectable=True,
         )
-        self.update_dialog_message = ft.Text(size=11, color=COLORS["muted"])
-        self.update_install_button = ft.Button(
+        self.update_dialog_message = ft.Text(size=12, color=COLORS["muted"])
+        self.update_progress_panel = ft.Container(
+            visible=False,
+            bgcolor=COLORS["panel_alt"],
+            border=ft.Border.all(1, COLORS["border"]),
+            border_radius=12,
+            padding=12,
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Text("下载进度", size=12, color=COLORS["muted"]),
+                            self.update_progress_percent,
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ),
+                    self.update_progress,
+                    ft.Row(
+                        [self.update_progress_bytes, self.update_progress_speed],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ),
+                ],
+                spacing=8,
+                tight=True,
+            ),
+        )
+        self.update_close_button = ft.TextButton(
+            content="稍后",
+            on_click=self.close_update_dialog,
+        )
+        self.update_cancel_button = ft.TextButton(
+            content="取消下载",
+            style=ft.ButtonStyle(color=COLORS["error"]),
+            visible=False,
+            on_click=self.cancel_available_update,
+        )
+        self.update_install_button = ft.FilledButton(
             content="立即更新",
             icon=ft.Icons.DOWNLOAD_ROUNDED,
             on_click=self.install_available_update,
         )
         self.update_dialog = ft.AlertDialog(
             modal=True,
-            title=self.update_dialog_title,
+            bgcolor=COLORS["panel"],
+            shape=ft.RoundedRectangleBorder(radius=20),
+            title=ft.Row(
+                [
+                    ft.Container(
+                        content=ft.Icon(
+                            ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
+                            size=21,
+                            color=COLORS["active"],
+                        ),
+                        alignment=ft.Alignment.CENTER,
+                        bgcolor=COLORS["active_bg"],
+                        border_radius=10,
+                        width=38,
+                        height=38,
+                    ),
+                    self.update_dialog_title,
+                ],
+                spacing=11,
+            ),
             content=ft.Column(
                 [
-                    self.update_dialog_notes,
-                    ft.Row(
-                        [self.update_progress, self.update_dialog_message],
-                        spacing=8,
+                    ft.Container(
+                        bgcolor=COLORS["panel_alt"],
+                        border_radius=12,
+                        padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+                        content=ft.Row(
+                            [
+                                ft.Text(
+                                    f"当前版本 {updater.APP_VERSION_LABEL}",
+                                    size=13,
+                                    color=COLORS["muted"],
+                                ),
+                                ft.Icon(
+                                    ft.Icons.ARROW_FORWARD_ROUNDED,
+                                    size=16,
+                                    color=COLORS["muted"],
+                                ),
+                                ft.Container(
+                                    bgcolor=COLORS["active_bg"],
+                                    border_radius=999,
+                                    padding=ft.Padding.symmetric(horizontal=10, vertical=3),
+                                    content=self.update_dialog_version_badge,
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            spacing=10,
+                        ),
                     ),
+                    self.update_dialog_notes,
+                    self.update_progress_panel,
+                    self.update_dialog_message,
                 ],
                 spacing=12,
                 tight=True,
-                width=520,
-                scroll=ft.ScrollMode.AUTO,
+                width=420,
             ),
             actions=[
-                ft.TextButton(content="稍后", on_click=self.close_update_dialog),
+                self.update_close_button,
+                self.update_cancel_button,
                 ft.TextButton(content="打开发布页", on_click=self.open_release_page),
                 self.update_install_button,
             ],
@@ -772,3 +874,4 @@ class AssistantDashboard(
         self.page.run_task(self._ui_update_pump)
         self.page.run_task(self._schedule_pump)
         self.page.run_task(self._startup_update_check)
+        self.page.run_task(self._startup_ocr_warmup)

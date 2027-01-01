@@ -255,6 +255,93 @@ class ArchiveTests(unittest.TestCase):
 
             shutil.rmtree(prepared.temporary_dir, ignore_errors=True)
 
+    def test_download_release_reports_progress_for_ota_and_fallback_to_full(self):
+        release = updater.ReleaseInfo(
+            version="1.6.4",
+            tag_name="v1.6.4",
+            name="v1.6.4",
+            notes="",
+            page_url="https://github.com/momoying/MoYomi/releases/tag/v1.6.4",
+            ota_url="https://github.com/momoying/MoYomi/releases/download/v1.6.4/ota.zip",
+            full_url="https://github.com/momoying/MoYomi/releases/download/v1.6.4/full.zip",
+        )
+        full_archive = io.BytesIO()
+        with zipfile.ZipFile(full_archive, "w") as archive:
+            archive.writestr("wrapper/ui.py", b"ui")
+            archive.writestr("wrapper/requirements.txt", b"requirements")
+            archive.writestr("wrapper/module/updater.py", b"updater")
+            archive.writestr(
+                "wrapper/.moyomi-version.json",
+                json.dumps({"version": "1.6.4", "tag": "v1.6.4"}),
+            )
+        payload = full_archive.getvalue()
+        events: list[updater.DownloadProgress] = []
+
+        def opener(request, **_kwargs):
+            if request.full_url == release.ota_url:
+                raise OSError("OTA not published")
+            return _Response(payload, request.full_url)
+
+        with mock.patch.object(updater, "APP_VERSION", "1.6.3"):
+            prepared = updater.download_release(
+                release,
+                opener=opener,
+                progress_callback=events.append,
+            )
+        try:
+            stages = [event.stage for event in events]
+            self.assertIn("downloading_full_fallback", stages)
+            self.assertEqual(stages[-2:], ["validating", "launching"])
+            full_events = [e for e in events if e.stage == "downloading_full_fallback"]
+            self.assertEqual(full_events[-1].downloaded, len(payload))
+            self.assertEqual(full_events[-1].total, len(payload))
+        finally:
+            import shutil
+
+            shutil.rmtree(prepared.temporary_dir, ignore_errors=True)
+
+    def test_download_release_can_be_cancelled_without_falling_back_to_full(self):
+        import threading
+
+        release = updater.ReleaseInfo(
+            version="1.6.4",
+            tag_name="v1.6.4",
+            name="v1.6.4",
+            notes="",
+            page_url="https://github.com/momoying/MoYomi/releases/tag/v1.6.4",
+            ota_url="https://github.com/momoying/MoYomi/releases/download/v1.6.4/ota.zip",
+            full_url="https://github.com/momoying/MoYomi/releases/download/v1.6.4/full.zip",
+        )
+        cancel_event = threading.Event()
+        attempted = []
+
+        class _CancellingResponse:
+            def __init__(self, url: str) -> None:
+                self._url = url
+                self.headers = {"Content-Length": str(256 * 1024)}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def geturl(self) -> str:
+                return self._url
+
+            def read(self, size: int) -> bytes:
+                cancel_event.set()
+                return b"x" * size
+
+        def opener(request, **_kwargs):
+            attempted.append(request.full_url)
+            return _CancellingResponse(request.full_url)
+
+        with self.assertRaises(updater.UpdateCancelledError):
+            updater.download_release(release, opener=opener, cancel_event=cancel_event)
+        # 取消 OTA 下载时绝不能回退去请求全量包。
+        self.assertEqual(attempted, [release.ota_url])
+
     def test_download_does_not_fall_back_to_github_source_archive(self):
         release = updater.ReleaseInfo(
             version="1.6.4",

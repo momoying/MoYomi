@@ -168,3 +168,12 @@ class OcrBackendTests(TestCase):
         self.assertIs(create_ocr(), self.engine)
         self.assertIs(create_ocr(), self.engine)
         self.assertEqual(self.factory.call_count, 2)
+
+    def test_warmup_ocr_succeeds_and_swallows_errors(self):
+        from module.ocr import warmup_ocr
+
+        self.factory.side_effect = [RuntimeError('missing models'), self.engine]
+        self.assertFalse(warmup_ocr())
+        self.assertTrue(warmup_ocr())
+        self.assertIs(create_ocr(), self.engine)
+        self.assertEqual(self.factory.call_count, 2)
