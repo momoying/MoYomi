@@ -290,15 +290,19 @@ class SettingsPageMixin:
     def load_update_result(self) -> None:
         result = updater.consume_update_result()
         if result is None:
+            self._has_update_error_banner = False
             return
-        self.update_status.value = result.get("message") or (
-            f"当前版本 {updater.APP_VERSION_LABEL}"
-        )
-        self.update_status.color = (
-            COLORS["done"]
-            if result.get("status") == "success"
-            else COLORS["error"]
-        )
+        message = (result.get("message") or "").strip()
+        version_prefix = f"当前版本 {updater.APP_VERSION_LABEL}"
+        if not message:
+            self.update_status.value = version_prefix
+        elif updater.APP_VERSION_LABEL in message:
+            self.update_status.value = message
+        else:
+            self.update_status.value = f"{version_prefix} · {message}"
+        is_success = result.get("status") == "success"
+        self._has_update_error_banner = not is_success
+        self.update_status.color = COLORS["done"] if is_success else COLORS["error"]
 
 
     async def _startup_update_check(self) -> None:
@@ -408,6 +412,7 @@ class SettingsPageMixin:
             return
         self.update_check_button.disabled = True
         if not silent:
+            self._has_update_error_banner = False
             self.update_status.value = "正在检查更新…"
             self.update_status.color = COLORS["muted"]
             self._safe_update()
@@ -428,8 +433,10 @@ class SettingsPageMixin:
                     self.update_status.color = COLORS["done"]
             else:
                 self.available_update = release
-                self.update_status.value = f"发现新版本 {release.version}"
-                self.update_status.color = COLORS["active"]
+                # 启动静默检查不覆盖上次更新/清理失败的红字报错，避免失败回滚后看不到原因。
+                if not (silent and getattr(self, "_has_update_error_banner", False)):
+                    self.update_status.value = f"发现新版本 {release.version}"
+                    self.update_status.color = COLORS["active"]
                 self.update_notice.content = f"检测到新版本 v{release.version} · 点击查看"
                 self.update_notice.visible = True
                 self._reset_update_dialog_state(release)

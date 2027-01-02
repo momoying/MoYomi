@@ -793,8 +793,9 @@ class DependencySyncAndCleanupTests(unittest.TestCase):
 
             commands = []
 
-            def fake_run(cmd, **_kwargs):
+            def fake_run(cmd, **kwargs):
                 commands.append(cmd)
+                self.assertIn("env", kwargs)
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             cleaned = updater._prune_redundant_dependencies(
@@ -802,12 +803,15 @@ class DependencySyncAndCleanupTests(unittest.TestCase):
                 root,
                 runner=fake_run,
                 finder=lambda *_args, **_kwargs: redundant,
+                unlock_waiter=lambda _path: True,
             )
-            self.assertEqual(cleaned, redundant)
+            self.assertEqual(cleaned.packages, ("imgaug", "scipy", "opencv-python"))
+            self.assertEqual(cleaned.model_dirs, ("ch_PP-OCRv4_det_infer",))
             self.assertEqual(
                 commands,
                 [
-                    [str(venv_py), "-m", "pip", "uninstall", "-y", "imgaug", "opencv-python", "scipy"],
+                    [str(venv_py), "-m", "pip", "uninstall", "-y", "imgaug", "scipy"],
+                    [str(venv_py), "-m", "pip", "uninstall", "-y", "opencv-python"],
                     [
                         str(venv_py),
                         "-m",
@@ -822,10 +826,69 @@ class DependencySyncAndCleanupTests(unittest.TestCase):
             self.assertFalse(legacy_dir.exists())
             self.assertTrue(onnx_file.is_file())
 
+    def test_locked_cv2_skips_opencv_uninstall_after_cleaning_other_orphans(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "MoYomi" / "app"
+            root.mkdir(parents=True)
+            portable_py = base / "MoYomi" / "runtime" / "python.exe"
+            portable_py.parent.mkdir(parents=True)
+            portable_py.touch()
+            cv2_pyd = base / "MoYomi" / "runtime" / "Lib" / "site-packages" / "cv2" / "cv2.pyd"
+            cv2_pyd.parent.mkdir(parents=True)
+            cv2_pyd.write_bytes(b"pyd")
+            legacy_dir = root / "models" / "ch_PP-OCRv4_det_infer"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "inference.pdmodel").write_bytes(b"old")
+
+            redundant = updater.RedundantDependencies(
+                packages=("opencv-python", "paddlepaddle", "scipy"),
+                model_dirs=("ch_PP-OCRv4_det_infer",),
+                estimated_bytes=500 * 1024 * 1024,
+            )
+            commands = []
+
+            def fake_run(cmd, **_kwargs):
+                commands.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with self.assertRaises(updater.UpdateError) as raised:
+                updater._prune_redundant_dependencies(
+                    str(portable_py),
+                    root,
+                    runner=fake_run,
+                    finder=lambda *_args, **_kwargs: redundant,
+                    unlock_waiter=lambda _path: False,
+                )
+            # 先把非 OpenCV 的大头包和旧模型目录安全清理掉，绝不碰被占用的 opencv-python。
+            self.assertEqual(
+                commands,
+                [[str(portable_py), "-m", "pip", "uninstall", "-y", "paddlepaddle", "scipy"]],
+            )
+            self.assertFalse(legacy_dir.exists())
+            self.assertIn("已先清理 2 个其他旧依赖", str(raised.exception))
+            self.assertIn("cv2.pyd 仍被其他进程占用", str(raised.exception))
+
+    def test_format_pip_error_returns_concise_chinese_guidance_on_winerror_5(self):
+        raw = (
+            "Traceback (most recent call last):\n"
+            "  File \"shutil.py\", line 868, in move\n"
+            "PermissionError: [WinError 5] 拒绝访问。: 'd:\\\\MoYomi\\\\runtime\\\\cv2.pyd'\n"
+        )
+        formatted = updater._format_pip_error(raw, "清理旧版依赖失败")
+        self.assertIn("清理旧版依赖失败", formatted)
+        self.assertIn("WinError 5", formatted)
+        self.assertIn("关闭所有 MoYomi 窗口", formatted)
+        self.assertNotIn("Traceback", formatted)
+
     def test_apply_dependency_cleanup_records_human_readable_summary(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "app"
             root.mkdir()
+            (root / ".moyomi-version.json").write_text(
+                json.dumps({"version": "1.9.5", "tag": "v1.9.5"}),
+                encoding="utf-8",
+            )
             redundant = updater.RedundantDependencies(
                 packages=("imgaug", "scipy"),
                 model_dirs=("ch_PP-OCRv4_det_infer",),
@@ -840,6 +903,7 @@ class DependencySyncAndCleanupTests(unittest.TestCase):
             self.assertTrue(ok)
             saved = updater.consume_update_result(root / "config" / "update_state.json")
             self.assertEqual(saved["status"], "success")
+            self.assertEqual(saved["version"], "1.9.5")
             self.assertIn("2 个旧版冗余依赖", saved["message"])
             self.assertIn("1 个旧模型目录", saved["message"])
             self.assertIn("120 MB", saved["message"])

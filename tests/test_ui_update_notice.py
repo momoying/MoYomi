@@ -294,6 +294,64 @@ class UpdateNoticeTests(unittest.IsolatedAsyncioTestCase):
         download.assert_not_called()
         self.assertIn("Git 开发目录", dashboard.update_dialog_message.value)
 
+    async def test_silent_startup_check_preserves_update_error_message(self):
+        dashboard = object.__new__(AssistantDashboard)
+        dashboard.page = SimpleNamespace(show_dialog=Mock())
+        dashboard.running = False
+        dashboard.tool_running = False
+        dashboard.available_update = None
+        dashboard.update_check_button = ft.Button()
+        dashboard.update_status = ft.Text()
+        dashboard.update_notice = ft.TextButton(visible=False)
+        dashboard.update_dialog_title = ft.Text()
+        dashboard.update_dialog_notes = ft.Text()
+        dashboard.update_dialog_message = ft.Text()
+        dashboard.update_progress = ft.ProgressBar(visible=False)
+        dashboard.update_install_button = ft.FilledButton()
+        dashboard.update_dialog = ft.AlertDialog()
+        dashboard._safe_update = Mock()
+        release = updater.ReleaseInfo(
+            version="1.9.4",
+            tag_name="v1.9.4",
+            name="v1.9.4",
+            notes="",
+            page_url="https://github.com/momoying/MoYomi/releases/tag/v1.9.4",
+            ota_url="",
+            full_url="",
+        )
+
+        with (
+            patch.object(updater, "APP_VERSION_LABEL", "1.9.3"),
+            patch.object(
+                updater,
+                "consume_update_result",
+                return_value={"status": "error", "message": "依赖更新失败：WinError 5"},
+            ),
+        ):
+            dashboard.load_update_result()
+
+        self.assertIn("当前版本 1.9.3", dashboard.update_status.value)
+        self.assertIn("WinError 5", dashboard.update_status.value)
+
+        with (
+            patch.object(updater, "is_git_checkout", return_value=False),
+            patch.object(updater, "check_for_update", return_value=release),
+        ):
+            await dashboard._check_for_updates(silent=True)
+
+        # 顶栏提示新版本，但设置页保留上次失败红字原因。
+        self.assertTrue(dashboard.update_notice.visible)
+        self.assertIn("WinError 5", dashboard.update_status.value)
+
+        # 用户手动点击检查更新后才刷新状态栏文本。
+        with (
+            patch.object(updater, "is_git_checkout", return_value=False),
+            patch.object(updater, "check_for_update", return_value=release),
+        ):
+            await dashboard._check_for_updates(silent=False)
+
+        self.assertEqual(dashboard.update_status.value, "发现新版本 1.9.4")
+
 
 if __name__ == "__main__":
     unittest.main()

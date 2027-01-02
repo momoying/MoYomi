@@ -551,6 +551,7 @@ class AssistantDashboard(
             f"当前版本 {updater.APP_VERSION_LABEL}",
             size=11,
             color=COLORS["muted"],
+            expand=True,
         )
         self.update_progress = ft.ProgressBar(
             value=None,

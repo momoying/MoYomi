@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,18 @@ _LEGACY_OCR_MODEL_DIRS = (
     "ch_ppocr_mobile_v2.0_cls_infer",
 )
 _OPENCV_CONFLICT_PACKAGES = frozenset({"opencv-python", "opencv-contrib-python"})
+
+
+def _installed_version_at(root: Path = PROJECT_ROOT) -> str:
+    try:
+        metadata = json.loads((Path(root) / ".moyomi-version.json").read_text(encoding="utf-8"))
+        version = metadata.get("version") if isinstance(metadata, dict) else None
+        if isinstance(version, str) and _VERSION_PATTERN.fullmatch(version):
+            return version
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    # Source checkouts without release metadata are development builds.
+    return "0.0.0"
 
 
 def _installed_version() -> str:
@@ -770,14 +783,101 @@ def format_size_mb(size_bytes: int) -> str:
     return f"{mb:.1f} MB" if mb < 10 else f"{mb:.0f} MB"
 
 
+def _clear_readonly(path: Path) -> None:
+    """清除 Windows 只读属性，避免从压缩包解压出的扩展模块在卸载时触发 WinError 5。"""
+    try:
+        if path.is_dir():
+            for item in path.rglob("*"):
+                try:
+                    os.chmod(item, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    continue
+        if path.exists():
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+
+
+def _is_file_writable_exclusively(path: Path) -> bool:
+    """通过同目录原地重命名探测文件是否被其他进程占用（不会修改文件内容）。"""
+    if not path.is_file():
+        return True
+    _clear_readonly(path)
+    probe = path.with_name(f".{path.name}.moyomi-probe-{os.getpid()}")
+    try:
+        path.rename(probe)
+        probe.rename(path)
+        return True
+    except OSError:
+        if probe.is_file() and not path.is_file():
+            try:
+                probe.rename(path)
+            except OSError:
+                pass
+        return False
+
+
+def _wait_until_file_unlocked(path: Path, *, timeout: float = 8.0, interval: float = 0.25) -> bool:
+    """等待刚退出的旧进程或杀毒软件释放 DLL 句柄；超时仍被占用则返回 False。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        if _is_file_writable_exclusively(path):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def _find_cv2_pyd_path(python_executable: str, root: Path) -> Optional[Path]:
+    """定位当前私有环境中的 cv2.pyd，用于卸载旧 OpenCV 前的锁预检。"""
+    py_path = Path(python_executable).resolve()
+    candidates = (
+        py_path.parent / "Lib" / "site-packages" / "cv2" / "cv2.pyd",
+        py_path.parent.parent / "Lib" / "site-packages" / "cv2" / "cv2.pyd",
+        Path(root).resolve() / ".venv" / "Lib" / "site-packages" / "cv2" / "cv2.pyd",
+        Path(root).resolve().parent / "runtime" / "Lib" / "site-packages" / "cv2" / "cv2.pyd",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _same_drive_pip_env(root: Path) -> tuple[dict[str, str], Optional[Path]]:
+    """在程序同盘创建临时目录给 pip 使用，避免跨盘 shutil.move 退化为复制+删除并放大文件锁。"""
+    env = os.environ.copy()
+    try:
+        temp_dir = Path(tempfile.mkdtemp(prefix=".moyomi-pip-tmp-", dir=str(root)))
+        env["TEMP"] = str(temp_dir)
+        env["TMP"] = str(temp_dir)
+        return env, temp_dir
+    except OSError:
+        return env, None
+
+
+def _format_pip_error(raw: str, prefix: str) -> str:
+    text = (raw or "").strip()
+    if "WinError 5" in text or "PermissionError" in text or "拒绝访问" in text:
+        match = re.search(r"PermissionError:[^\r\n]+", text)
+        detail = match.group(0).strip() if match else "文件被其他程序占用或无写入权限"
+        return (
+            f"{prefix}：{detail}。"
+            "请先关闭所有 MoYomi 窗口（含任务管理器中残留的 python.exe）并避开杀毒软件扫描后重试。"
+        )
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    tail = "\n".join(lines[-4:]) if lines else "pip 执行失败"
+    return f"{prefix}：{tail[-400:]}"
+
+
 def _prune_redundant_dependencies(
     python_executable: str,
     root: Path,
     *,
     runner: Callable[..., Any] = subprocess.run,
     finder: Callable[..., RedundantDependencies] = find_redundant_dependencies,
+    unlock_waiter: Callable[[Path], bool] = _wait_until_file_unlocked,
 ) -> RedundantDependencies:
-    """在私有环境中卸载冗余包、必要时恢复 opencv-python-headless 并清理旧 Paddle 模型目录。"""
+    """在私有环境中分两阶段卸载冗余包：先清非 OpenCV 大头包，再在确认无占用后清理冲突 OpenCV。"""
     resolved_root = Path(root).resolve()
     if not is_private_python_environment(python_executable, resolved_root):
         return RedundantDependencies()
@@ -786,60 +886,132 @@ def _prune_redundant_dependencies(
     if not redundant.has_items:
         return redundant
 
-    if redundant.packages:
-        uninstall = runner(
-            [python_executable, "-m", "pip", "uninstall", "-y", *redundant.packages],
-            cwd=str(resolved_root),
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        if uninstall.returncode != 0:
-            message = (uninstall.stderr or uninstall.stdout or "pip uninstall 失败").strip()
-            raise UpdateError(f"清理旧版依赖失败：{message[-1000:]}")
+    opencv_packages = tuple(pkg for pkg in redundant.packages if pkg in _OPENCV_CONFLICT_PACKAGES)
+    regular_packages = tuple(pkg for pkg in redundant.packages if pkg not in _OPENCV_CONFLICT_PACKAGES)
+    removed_packages: list[str] = []
+    removed_model_dirs: list[str] = []
+    skipped_opencv = False
 
-        # 卸载旧 opencv-python / opencv-contrib-python 会一并删掉共用 cv2 目录下的加载脚本，需重装 headless 恢复。
-        if _OPENCV_CONFLICT_PACKAGES & set(redundant.packages):
-            specs = _parse_requirements_specs(resolved_root / "requirements.txt")
-            headless_spec = specs.get("opencv-python-headless")
-            if headless_spec:
-                reinstall = runner(
-                    [
-                        python_executable,
-                        "-m",
-                        "pip",
-                        "install",
-                        "--force-reinstall",
-                        "--no-deps",
-                        headless_spec,
-                    ],
+    pip_env, pip_temp_dir = _same_drive_pip_env(resolved_root)
+    try:
+        # 阶段 1：先卸载普通冗余包（Paddle / SciPy 等大头），避免因 cv2.pyd 被占用导致全部清理中止。
+        if regular_packages:
+            uninstall = runner(
+                [python_executable, "-m", "pip", "uninstall", "-y", *regular_packages],
+                cwd=str(resolved_root),
+                env=pip_env,
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            if uninstall.returncode != 0:
+                raise UpdateError(
+                    _format_pip_error(uninstall.stderr or uninstall.stdout, "清理旧版依赖失败")
+                )
+            removed_packages.extend(regular_packages)
+
+        # 删除旧 PaddleOCR 模型目录（无进程占用）。
+        for dir_name in redundant.model_dirs:
+            target = resolved_root / "models" / dir_name
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            if not target.exists():
+                removed_model_dirs.append(dir_name)
+
+        # 阶段 2：单独处理冲突的 OpenCV 包，卸载前先确认 cv2.pyd 已解除占用，防止半途失败破坏 cv2 目录。
+        if opencv_packages:
+            cv2_pyd = _find_cv2_pyd_path(python_executable, resolved_root)
+            if cv2_pyd is not None:
+                _clear_readonly(cv2_pyd.parent)
+            if cv2_pyd is not None and not unlock_waiter(cv2_pyd):
+                skipped_opencv = True
+            else:
+                uninstall_cv = runner(
+                    [python_executable, "-m", "pip", "uninstall", "-y", *opencv_packages],
                     cwd=str(resolved_root),
+                    env=pip_env,
                     capture_output=True,
                     text=True,
                     timeout=600,
                 )
-                if reinstall.returncode != 0:
-                    message = (reinstall.stderr or reinstall.stdout or "恢复 OpenCV 失败").strip()
-                    raise UpdateError(f"恢复 opencv-python-headless 失败：{message[-1000:]}")
+                if uninstall_cv.returncode != 0:
+                    raise UpdateError(
+                        _format_pip_error(
+                            uninstall_cv.stderr or uninstall_cv.stdout,
+                            "清理旧版 OpenCV 失败",
+                        )
+                    )
+                removed_packages.extend(opencv_packages)
 
-    for dir_name in redundant.model_dirs:
-        target = resolved_root / "models" / dir_name
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-    return redundant
+                # 卸载旧 opencv-python / opencv-contrib-python 会一并删掉共用 cv2 加载脚本，需重装 headless 恢复。
+                specs = _parse_requirements_specs(resolved_root / "requirements.txt")
+                headless_spec = specs.get("opencv-python-headless")
+                if headless_spec:
+                    reinstall = runner(
+                        [
+                            python_executable,
+                            "-m",
+                            "pip",
+                            "install",
+                            "--force-reinstall",
+                            "--no-deps",
+                            headless_spec,
+                        ],
+                        cwd=str(resolved_root),
+                        env=pip_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=600,
+                    )
+                    if reinstall.returncode != 0:
+                        raise UpdateError(
+                            _format_pip_error(
+                                reinstall.stderr or reinstall.stdout,
+                                "恢复 opencv-python-headless 失败",
+                            )
+                        )
+    finally:
+        if pip_temp_dir is not None:
+            shutil.rmtree(pip_temp_dir, ignore_errors=True)
+
+    if skipped_opencv:
+        progress = []
+        if removed_packages:
+            progress.append(f"已先清理 {len(removed_packages)} 个其他旧依赖")
+        if removed_model_dirs:
+            progress.append(f"{len(removed_model_dirs)} 个旧模型目录")
+        prefix = ("，".join(progress) + "；但") if progress else ""
+        raise UpdateError(
+            f"{prefix}cv2.pyd 仍被其他进程占用（已跳过卸载以免损坏 OpenCV）。"
+            "请先关闭所有 MoYomi 窗口（含任务管理器中残留的 python.exe）后再点一次「清理冗余依赖」。"
+        )
+
+    return RedundantDependencies(
+        packages=tuple(removed_packages),
+        model_dirs=tuple(removed_model_dirs),
+        estimated_bytes=redundant.estimated_bytes,
+    )
 
 
 def _install_requirements(python_executable: str, requirements: Path) -> None:
-    result = subprocess.run(
-        [python_executable, "-m", "pip", "install", "-r", str(requirements)],
-        cwd=str(requirements.parent),
-        capture_output=True,
-        text=True,
-        timeout=1800,
-    )
+    cv2_pyd = _find_cv2_pyd_path(python_executable, requirements.parent)
+    if cv2_pyd is not None:
+        _clear_readonly(cv2_pyd.parent)
+    pip_env, pip_temp_dir = _same_drive_pip_env(requirements.parent)
+    try:
+        result = subprocess.run(
+            [python_executable, "-m", "pip", "install", "-r", str(requirements)],
+            cwd=str(requirements.parent),
+            env=pip_env,
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+    finally:
+        if pip_temp_dir is not None:
+            shutil.rmtree(pip_temp_dir, ignore_errors=True)
     if result.returncode != 0:
-        message = (result.stderr or result.stdout or "pip 执行失败").strip()
-        raise UpdateError(f"依赖更新失败：{message[-1000:]}")
+        raise UpdateError(_format_pip_error(result.stderr or result.stdout, "依赖更新失败"))
     # 依赖安装完成后，若当前是项目专属环境，顺带清理不再需要的旧版孤儿依赖；清理失败不阻断已成功的更新。
     try:
         _prune_redundant_dependencies(python_executable, requirements.parent)
@@ -1037,6 +1209,7 @@ def apply_dependency_cleanup(
 ) -> bool:
     """在独立进程中清理私有环境的冗余旧依赖与旧 OCR 模型目录，并重启界面。"""
     resolved_root = Path(root).resolve()
+    current_version = _installed_version_at(resolved_root)
     state_path = resolved_root / "config" / "update_state.json"
     state = _load_state(state_path)
     try:
@@ -1057,7 +1230,7 @@ def apply_dependency_cleanup(
             message = "当前环境没有需要清理的旧版冗余依赖"
         state["last_result"] = {
             "status": "success",
-            "version": APP_VERSION,
+            "version": current_version,
             "message": message,
         }
         _save_state(state_path, state)
@@ -1065,7 +1238,7 @@ def apply_dependency_cleanup(
     except Exception as exc:
         state["last_result"] = {
             "status": "error",
-            "version": APP_VERSION,
+            "version": current_version,
             "message": str(exc),
         }
         _save_state(state_path, state)
@@ -1132,6 +1305,8 @@ def _main() -> int:
         root, python_executable, parent_pid = args.cleanup
         try:
             _wait_for_process(int(parent_pid))
+            # 给 Windows 与杀毒软件短暂缓冲，等待旧进程完全释放已映射的 .pyd / .dll 句柄。
+            time.sleep(0.5)
             success = apply_dependency_cleanup(Path(root), python_executable)
             shutil.rmtree(Path(__file__).resolve().parent, ignore_errors=True)
             return 0 if success else 1
@@ -1140,7 +1315,7 @@ def _main() -> int:
             state = _load_state(state_path)
             state["last_result"] = {
                 "status": "error",
-                "version": APP_VERSION,
+                "version": _installed_version_at(Path(root)),
                 "message": str(exc),
             }
             _save_state(state_path, state)
@@ -1159,6 +1334,7 @@ def _main() -> int:
     archive, root, python_executable, version, parent_pid = args.apply
     try:
         _wait_for_process(int(parent_pid))
+        time.sleep(0.5)
         success = apply_update(
             Path(archive),
             Path(root),
