@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hashlib
+import importlib
+import importlib.metadata
 import json
 import os
 import re
@@ -17,7 +20,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 
 GITHUB_REPOSITORY = "momoying/MoYomi"
@@ -42,6 +45,13 @@ _PROTECTED_ROOTS = {
 _PROTECTED_FILES = {".env"}
 _REQUIRED_FILES = {"ui.py", "requirements.txt", "module/updater.py"}
 _PATCH_METADATA_PATH = ".moyomi-update.json"
+_BASE_PYTHON_PACKAGES = frozenset({"pip", "setuptools", "wheel"})
+_LEGACY_OCR_MODEL_DIRS = (
+    "ch_PP-OCRv4_det_infer",
+    "ch_PP-OCRv4_rec_infer",
+    "ch_ppocr_mobile_v2.0_cls_infer",
+)
+_OPENCV_CONFLICT_PACKAGES = frozenset({"opencv-python", "opencv-contrib-python"})
 
 
 def _installed_version() -> str:
@@ -79,6 +89,17 @@ class DownloadProgress:
     downloaded: int = 0
     total: Optional[int] = None
     speed_bps: float = 0.0
+
+
+@dataclass(frozen=True)
+class RedundantDependencies:
+    packages: tuple[str, ...] = ()
+    model_dirs: tuple[str, ...] = ()
+    estimated_bytes: int = 0
+
+    @property
+    def has_items(self) -> bool:
+        return bool(self.packages or self.model_dirs)
 
 
 @dataclass(frozen=True)
@@ -539,6 +560,275 @@ def _restore_files(root: Path, backup: Path, touched: set[str], existed: set[str
             destination.unlink()
 
 
+def _normalize_package_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def is_private_python_environment(
+    python_executable: str = sys.executable,
+    root: Path = PROJECT_ROOT,
+) -> bool:
+    """仅当解释器位于项目专属 .venv/venv 或便携版同级 runtime 目录时返回 True，避免误删系统全局包。"""
+    try:
+        resolved_python = Path(python_executable).resolve()
+        resolved_root = Path(root).resolve()
+    except OSError:
+        return False
+    candidates = (
+        resolved_root / ".venv",
+        resolved_root / "venv",
+        resolved_root.parent / "runtime",
+    )
+    return any(resolved_python.is_relative_to(folder) for folder in candidates)
+
+
+def _collect_requirements_files(
+    requirements: Path,
+    *,
+    seen: Optional[set[Path]] = None,
+) -> list[Path]:
+    """递归收集 requirements.txt 及其通过 -r 引用的本地依赖清单文件。"""
+    visited = set() if seen is None else seen
+    try:
+        resolved = requirements.resolve()
+    except OSError:
+        return []
+    if resolved in visited or not resolved.is_file():
+        return []
+    visited.add(resolved)
+    files = [resolved]
+    try:
+        lines = resolved.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return files
+    for raw_line in lines:
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        match = re.match(r"^(?:-r|--requirement)\s+(.+)$", line)
+        if not match:
+            continue
+        ref = (resolved.parent / match.group(1).strip().strip("\"'")).resolve()
+        if ref.is_relative_to(resolved.parent):
+            files.extend(_collect_requirements_files(ref, seen=visited))
+    return files
+
+
+def _requirements_snapshot(root: Path) -> dict[str, bytes]:
+    """读取 requirements.txt 及其关联清单的字节内容，避免只改 requirements-common.txt 时漏装依赖。"""
+    entry = root / "requirements.txt"
+    if not entry.is_file():
+        return {}
+    resolved_root = root.resolve()
+    snapshot: dict[str, bytes] = {}
+    for file_path in _collect_requirements_files(entry):
+        try:
+            key = file_path.relative_to(resolved_root).as_posix()
+            snapshot[key] = file_path.read_bytes()
+        except (OSError, ValueError):
+            continue
+    return snapshot
+
+
+def _requirement_applies(spec: str) -> tuple[Optional[str], bool]:
+    """解析单条 PEP 508 依赖声明，返回 (规范化包名, 是否适用于当前环境)。"""
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+
+        req = Requirement(spec)
+        applies = True if req.marker is None else bool(req.marker.evaluate())
+        return _normalize_package_name(req.name), applies
+    except ImportError:
+        pass
+    except Exception:
+        return None, False
+
+    body, _, marker = spec.partition(";")
+    if marker and "extra ==" in marker.replace(" ", ""):
+        return None, False
+    match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", body.strip())
+    if not match:
+        return None, False
+    return _normalize_package_name(match.group(1)), True
+
+
+def _parse_requirements_specs(requirements: Path) -> dict[str, str]:
+    """解析依赖清单中的全部有效直接依赖，返回 {规范化包名: 去掉注释后的原始声明}。"""
+    specs: dict[str, str] = {}
+    for file_path in _collect_requirements_files(requirements):
+        try:
+            lines = file_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for raw_line in lines:
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or line.startswith("-"):
+                continue
+            name, applies = _requirement_applies(line)
+            if name and applies:
+                specs[name] = line
+    return specs
+
+
+def _directory_size(folder: Path) -> int:
+    total = 0
+    try:
+        for item in folder.rglob("*"):
+            if item.is_file():
+                try:
+                    total += item.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
+
+
+def _distribution_size(dist: Any) -> int:
+    total = 0
+    files = getattr(dist, "files", None) or ()
+    for rel in files:
+        try:
+            path = Path(dist.locate_file(rel))
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def find_legacy_ocr_model_dirs(root: Path = PROJECT_ROOT) -> list[Path]:
+    """返回 models/ 目录下残留的旧版 PaddleOCR 模型文件夹。"""
+    models_dir = Path(root) / "models"
+    return [
+        models_dir / name
+        for name in _LEGACY_OCR_MODEL_DIRS
+        if (models_dir / name).is_dir()
+    ]
+
+
+def find_redundant_dependencies(
+    root: Path = PROJECT_ROOT,
+    *,
+    python_executable: str = sys.executable,
+    distributions: Optional[Iterable[Any]] = None,
+) -> RedundantDependencies:
+    """对比当前依赖清单与私有 Python 环境已安装包，找出不再被使用的冗余孤儿包与旧模型目录。"""
+    resolved_root = Path(root).resolve()
+    requirements = resolved_root / "requirements.txt"
+    if not requirements.is_file():
+        return RedundantDependencies()
+    if distributions is None and not is_private_python_environment(python_executable, resolved_root):
+        return RedundantDependencies()
+
+    specs = _parse_requirements_specs(requirements)
+    if not specs:
+        return RedundantDependencies()
+
+    if distributions is None:
+        importlib.invalidate_caches()
+        distributions = importlib.metadata.distributions()
+
+    installed: dict[str, Any] = {}
+    for dist in distributions:
+        raw_name = None
+        metadata = getattr(dist, "metadata", None)
+        if metadata is not None:
+            raw_name = metadata.get("Name") if hasattr(metadata, "get") else metadata["Name"]
+        if not raw_name:
+            raw_name = getattr(dist, "name", None)
+        if raw_name:
+            installed[_normalize_package_name(str(raw_name))] = dist
+
+    keep: set[str] = set()
+    pending = deque(set(specs) | set(_BASE_PYTHON_PACKAGES))
+    while pending:
+        current = pending.popleft()
+        if current in keep or current not in installed:
+            continue
+        keep.add(current)
+        for req_text in getattr(installed[current], "requires", None) or ():
+            dep_name, applies = _requirement_applies(req_text)
+            if dep_name and applies and dep_name in installed and dep_name not in keep:
+                pending.append(dep_name)
+
+    orphans = sorted(set(installed) - keep)
+    legacy_dirs = find_legacy_ocr_model_dirs(resolved_root)
+    estimated = sum(_distribution_size(installed[name]) for name in orphans)
+    estimated += sum(_directory_size(folder) for folder in legacy_dirs)
+    return RedundantDependencies(
+        packages=tuple(orphans),
+        model_dirs=tuple(folder.name for folder in legacy_dirs),
+        estimated_bytes=estimated,
+    )
+
+
+def format_size_mb(size_bytes: int) -> str:
+    if size_bytes <= 0:
+        return "0 MB"
+    mb = size_bytes / (1024 * 1024)
+    return f"{mb:.1f} MB" if mb < 10 else f"{mb:.0f} MB"
+
+
+def _prune_redundant_dependencies(
+    python_executable: str,
+    root: Path,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    finder: Callable[..., RedundantDependencies] = find_redundant_dependencies,
+) -> RedundantDependencies:
+    """在私有环境中卸载冗余包、必要时恢复 opencv-python-headless 并清理旧 Paddle 模型目录。"""
+    resolved_root = Path(root).resolve()
+    if not is_private_python_environment(python_executable, resolved_root):
+        return RedundantDependencies()
+
+    redundant = finder(resolved_root, python_executable=python_executable)
+    if not redundant.has_items:
+        return redundant
+
+    if redundant.packages:
+        uninstall = runner(
+            [python_executable, "-m", "pip", "uninstall", "-y", *redundant.packages],
+            cwd=str(resolved_root),
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if uninstall.returncode != 0:
+            message = (uninstall.stderr or uninstall.stdout or "pip uninstall 失败").strip()
+            raise UpdateError(f"清理旧版依赖失败：{message[-1000:]}")
+
+        # 卸载旧 opencv-python / opencv-contrib-python 会一并删掉共用 cv2 目录下的加载脚本，需重装 headless 恢复。
+        if _OPENCV_CONFLICT_PACKAGES & set(redundant.packages):
+            specs = _parse_requirements_specs(resolved_root / "requirements.txt")
+            headless_spec = specs.get("opencv-python-headless")
+            if headless_spec:
+                reinstall = runner(
+                    [
+                        python_executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--force-reinstall",
+                        "--no-deps",
+                        headless_spec,
+                    ],
+                    cwd=str(resolved_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+                if reinstall.returncode != 0:
+                    message = (reinstall.stderr or reinstall.stdout or "恢复 OpenCV 失败").strip()
+                    raise UpdateError(f"恢复 opencv-python-headless 失败：{message[-1000:]}")
+
+    for dir_name in redundant.model_dirs:
+        target = resolved_root / "models" / dir_name
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    return redundant
+
+
 def _install_requirements(python_executable: str, requirements: Path) -> None:
     result = subprocess.run(
         [python_executable, "-m", "pip", "install", "-r", str(requirements)],
@@ -550,6 +840,11 @@ def _install_requirements(python_executable: str, requirements: Path) -> None:
     if result.returncode != 0:
         message = (result.stderr or result.stdout or "pip 执行失败").strip()
         raise UpdateError(f"依赖更新失败：{message[-1000:]}")
+    # 依赖安装完成后，若当前是项目专属环境，顺带清理不再需要的旧版孤儿依赖；清理失败不阻断已成功的更新。
+    try:
+        _prune_redundant_dependencies(python_executable, requirements.parent)
+    except Exception:
+        pass
 
 
 def _creation_flags() -> int:
@@ -617,17 +912,7 @@ def apply_update(
                 backup_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(destination, backup_file)
 
-        old_requirements = (
-            (root / "requirements.txt").read_bytes()
-            if (root / "requirements.txt").is_file()
-            else b""
-        )
-        staged_requirements = stage / "requirements.txt"
-        new_requirements = (
-            staged_requirements.read_bytes()
-            if staged_requirements.is_file()
-            else old_requirements
-        )
+        old_requirements = _requirements_snapshot(root)
 
         try:
             files_to_delete = deleted_files if metadata is not None else old_managed - new_managed
@@ -640,6 +925,7 @@ def apply_update(
                 destination = _safe_destination(root, relative)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, destination)
+            new_requirements = _requirements_snapshot(root)
             if old_requirements != new_requirements:
                 requirements_installer(python_executable, root / "requirements.txt")
             state["managed_files"] = sorted(new_managed)
@@ -742,6 +1028,93 @@ def launch_installer(
     )
 
 
+def apply_dependency_cleanup(
+    root: Path,
+    python_executable: str,
+    *,
+    restart: bool = True,
+    pruner: Callable[[str, Path], RedundantDependencies] = _prune_redundant_dependencies,
+) -> bool:
+    """在独立进程中清理私有环境的冗余旧依赖与旧 OCR 模型目录，并重启界面。"""
+    resolved_root = Path(root).resolve()
+    state_path = resolved_root / "config" / "update_state.json"
+    state = _load_state(state_path)
+    try:
+        cleaned = pruner(python_executable, resolved_root)
+        parts = []
+        if cleaned.packages:
+            parts.append(f"{len(cleaned.packages)} 个旧版冗余依赖")
+        if cleaned.model_dirs:
+            parts.append(f"{len(cleaned.model_dirs)} 个旧模型目录")
+        if parts:
+            size_hint = (
+                f"，释放约 {format_size_mb(cleaned.estimated_bytes)}"
+                if cleaned.estimated_bytes > 0
+                else ""
+            )
+            message = f"已清理{'和'.join(parts)}{size_hint}"
+        else:
+            message = "当前环境没有需要清理的旧版冗余依赖"
+        state["last_result"] = {
+            "status": "success",
+            "version": APP_VERSION,
+            "message": message,
+        }
+        _save_state(state_path, state)
+        success = True
+    except Exception as exc:
+        state["last_result"] = {
+            "status": "error",
+            "version": APP_VERSION,
+            "message": str(exc),
+        }
+        _save_state(state_path, state)
+        success = False
+
+    if restart:
+        subprocess.Popen(
+            [python_executable, str(resolved_root / "ui.py")],
+            cwd=str(resolved_root),
+            creationflags=_creation_flags(),
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return success
+
+
+def launch_dependency_cleanup(
+    *,
+    root: Path = PROJECT_ROOT,
+    python_executable: str = sys.executable,
+    process_id: int = os.getpid(),
+) -> Path:
+    """复制独立清理脚本并在主程序退出后执行，规避 Windows 下 cv2.pyd 文件锁。"""
+    if not is_private_python_environment(python_executable, root):
+        raise UpdateError("当前未使用项目专属虚拟环境，已跳过清理以防误删系统全局依赖")
+    temporary_dir = Path(tempfile.mkdtemp(prefix="moyomi-cleanup-"))
+    helper = temporary_dir / "moyomi_cleanup_helper.py"
+    shutil.copy2(Path(__file__), helper)
+    subprocess.Popen(
+        [
+            python_executable,
+            str(helper),
+            "--cleanup",
+            str(Path(root).resolve()),
+            python_executable,
+            str(process_id),
+        ],
+        cwd=str(temporary_dir.parent),
+        creationflags=_creation_flags(),
+        close_fds=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return temporary_dir
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -749,7 +1122,38 @@ def _main() -> int:
         nargs=5,
         metavar=("ARCHIVE", "ROOT", "PYTHON", "VERSION", "PARENT_PID"),
     )
+    parser.add_argument(
+        "--cleanup",
+        nargs=3,
+        metavar=("ROOT", "PYTHON", "PARENT_PID"),
+    )
     args = parser.parse_args()
+    if args.cleanup:
+        root, python_executable, parent_pid = args.cleanup
+        try:
+            _wait_for_process(int(parent_pid))
+            success = apply_dependency_cleanup(Path(root), python_executable)
+            shutil.rmtree(Path(__file__).resolve().parent, ignore_errors=True)
+            return 0 if success else 1
+        except Exception as exc:
+            state_path = Path(root) / "config" / "update_state.json"
+            state = _load_state(state_path)
+            state["last_result"] = {
+                "status": "error",
+                "version": APP_VERSION,
+                "message": str(exc),
+            }
+            _save_state(state_path, state)
+            subprocess.Popen(
+                [python_executable, str(Path(root) / "ui.py")],
+                cwd=str(root),
+                creationflags=_creation_flags(),
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return 1
     if not args.apply:
         return 0
     archive, root, python_executable, version, parent_pid = args.apply

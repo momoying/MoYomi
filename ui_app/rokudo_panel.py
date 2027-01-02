@@ -93,6 +93,7 @@ class RokudoPanel:
                                   setting_row("悬赏邀请策略", self.policy), self.stats,
                                   self.issue], spacing=12, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         self.log = build_log_view(spacing=6)
+        self._log_sequence = 0
         self.empty = ft.Column([ft.Icon(ft.Icons.TERMINAL_ROUNDED, color=COLORS["muted"]),
                                 ft.Text("等待任务启动", color=COLORS["muted"], size=13)],
                                expand=True, alignment=ft.MainAxisAlignment.CENTER,
@@ -149,14 +150,16 @@ class RokudoPanel:
     def write(self, text, color="text", *, divider=False):
         if len(self.log.controls) >= self.log_limit:
             self.log.controls.pop(0)
+        self._log_sequence = getattr(self, "_log_sequence", 0) + 1
+        key = f"rokudo-log-{self._log_sequence}"
         message = ft.Text(text, color=COLORS[color], size=14, selectable=True,
                           weight=ft.FontWeight.W_600 if color == "done" else None, expand=not divider)
         if divider:
-            self.log.controls.append(ft.Row([ft.Divider(expand=True), message, ft.Divider(expand=True)]))
+            self.log.controls.append(ft.Row([ft.Divider(expand=True), message, ft.Divider(expand=True)], key=key))
         else:
             stamp = time.strftime("%H:%M:%S")
             self.log.controls.append(ft.Row([ft.Text(stamp, size=13, color=COLORS["muted"], font_family="Consolas"),
-                                             message], spacing=12, vertical_alignment=ft.CrossAxisAlignment.START))
+                                             message], key=key, spacing=12, vertical_alignment=ft.CrossAxisAlignment.START))
         self.log.visible = True
         self.empty.visible = False
 

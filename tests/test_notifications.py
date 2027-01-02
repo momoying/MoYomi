@@ -52,7 +52,8 @@ class NotificationTests(unittest.TestCase):
 
     def test_all_twelve_roles_include_both_positive_cross_region_results(self):
         body = notify.build_detection_summary(self.state, NOW)[2]
-        for text in ("同区 6 / 跨区 6，合计 12", "普通勾协：1", "现世勾协：1", "无勾协：10"):
+        self.assertNotIn("统计范围", body)
+        for text in ("普通勾协：1", "现世勾协：1", "无勾协：10"):
             self.assertIn(text, body)
 
     def test_merchant_summary_waits_for_all_regions_and_revisits(self):
@@ -74,8 +75,10 @@ class NotificationTests(unittest.TestCase):
         role[MERCHANT_TASK]["refresh_state"] = "used"
         role[MERCHANT_TASK]["special_shards"] = [{"count": 2, "price": 90}]
         text = notify.build_detection_summary(state, now)[2]
-        self.assertIn("蓝票：50 勾玉（IOS 跨区）", text)
-        self.assertIn("黑碎2张：90 勾玉（IOS 同区）", text)
+        self.assertIn("- 蓝票：50 勾玉", text)
+        self.assertNotIn("蓝票：50 勾玉（", text)
+        self.assertIn("- 黑碎2张：90 勾玉", text)
+        self.assertNotIn("黑碎2张：90 勾玉（", text)
         self.assertNotIn("70 勾玉", text)
 
     def test_nine_completed_roles_do_not_produce_an_incomplete_summary(self):
@@ -84,11 +87,13 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(self.send().status, "not_ready")
         self.sender.assert_not_called()
 
-    def test_disabled_cross_region_is_explicit_in_the_total(self):
+    def test_disabled_cross_region_excludes_those_roles_from_counts(self):
         for account in self.state["accounts"].values():
             account["systems"]["IOS"]["cross_region_enabled"] = False
         body = notify.build_detection_summary(self.state, NOW)[2]
-        self.assertIn("同区 6 / 跨区 3，合计 9", body)
+        self.assertNotIn("统计范围", body)
+        for text in ("普通勾协：1", "现世勾协：0", "无勾协：8"):
+            self.assertIn(text, body)
 
     def test_missing_invalid_old_and_future_results_block_sending(self):
         original = copy.deepcopy(self.state)

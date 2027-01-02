@@ -216,9 +216,8 @@ class OcrModelPathTests(unittest.TestCase):
         self.assertTrue(models.is_dir())
         self.assertFalse((PROJECT_ROOT / ("mod" + "le")).exists())
         expected = {
-            "ch_PP-OCRv4_det_infer",
-            "ch_PP-OCRv4_rec_infer",
-            "ch_ppocr_mobile_v2.0_cls_infer",
+            "ch_PP-OCRv4_det_mobile.onnx",
+            "ch_PP-OCRv4_rec_mobile.onnx",
         }
         self.assertTrue(expected.issubset({path.name for path in models.iterdir()}))
 

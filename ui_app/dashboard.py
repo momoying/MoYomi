@@ -134,19 +134,51 @@ class AssistantDashboard(
             color=COLORS["muted"],
             overflow=ft.TextOverflow.ELLIPSIS,
         )
-        self.important_filter_button = ft.Button(
-            content="只看有结果",
-            icon=ft.Icons.FILTER_ALT_ROUNDED,
-            height=30,
-            style=ft.ButtonStyle(
-                elevation=0, shadow_color="transparent", icon_size=16,
-                padding=ft.Padding.symmetric(horizontal=12),
-                shape=ft.RoundedRectangleBorder(radius=7),
-                text_style=ft.TextStyle(size=13, weight=ft.FontWeight.W_500),
-                overlay_color={ft.ControlState.HOVERED: "#16FFFFFF", ft.ControlState.PRESSED: "#26FFFFFF"},
+        self._important_filter_all_text = ft.Text(
+            "全部",
+            size=12,
+            weight=ft.FontWeight.W_600,
+            color=COLORS["on_active"],
+            no_wrap=True,
+        )
+        self._important_filter_hits_text = ft.Text(
+            "出货 (0)",
+            size=12,
+            weight=ft.FontWeight.W_500,
+            color=COLORS["muted"],
+            no_wrap=True,
+        )
+        self._important_filter_all_tab = ft.Container(
+            content=self._important_filter_all_text,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            border_radius=7,
+            bgcolor=COLORS["active"],
+            ink=True,
+            tooltip="显示全部角色",
+            on_click=lambda _event: self._set_important_filter(False),
+        )
+        self._important_filter_hits_tab = ft.Container(
+            content=self._important_filter_hits_text,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            border_radius=7,
+            bgcolor="transparent",
+            ink=True,
+            tooltip="只显示发现勾协、蓝票或特惠黑碎的角色",
+            on_click=lambda _event: self._set_important_filter(True),
+        )
+        self.important_filter_button = ft.Container(
+            bgcolor=with_alpha(COLORS["panel"], "CC"),
+            border=ft.Border.all(1, with_alpha(COLORS["active"], "55")),
+            border_radius=9,
+            padding=2,
+            content=ft.Row(
+                [
+                    self._important_filter_all_tab,
+                    self._important_filter_hits_tab,
+                ],
+                spacing=2,
+                tight=True,
             ),
-            tooltip="只显示发现勾协或蓝票的角色",
-            on_click=self.toggle_important_filter,
         )
         self.hide_unavailable_tasks = ft.Switch(
             value=bool(self.settings.get("hide_unavailable_tasks", False)),
@@ -541,6 +573,90 @@ class AssistantDashboard(
             icon=ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
             on_click=self.check_for_updates,
         )
+        self._redundant_dependencies = updater.RedundantDependencies()
+        self.cleanup_deps_status = ft.Text(
+            "",
+            size=12,
+            color=COLORS["muted"],
+            expand=True,
+        )
+        self.cleanup_deps_button = ft.Button(
+            content="清理冗余依赖",
+            icon=ft.Icons.CLEANING_SERVICES_ROUNDED,
+            on_click=self.open_dependency_cleanup_dialog,
+        )
+        self.cleanup_deps_section = ft.Column(
+            [
+                ft.Divider(height=10, color=COLORS["border"]),
+                ft.Row(
+                    [
+                        self.cleanup_deps_status,
+                        self.cleanup_deps_button,
+                    ],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    spacing=12,
+                ),
+            ],
+            spacing=8,
+            visible=False,
+        )
+        self.cleanup_dialog_summary = ft.Text("", size=13, color=COLORS["text"])
+        self.cleanup_dialog_detail = ft.Text("", size=11, color=COLORS["muted"])
+        self.cleanup_dialog_message = ft.Text("", size=12, color=COLORS["muted"])
+        self.cleanup_confirm_button = ft.Button(
+            content="开始清理并重启",
+            icon=ft.Icons.CLEANING_SERVICES_ROUNDED,
+            bgcolor=COLORS["active"],
+            color=COLORS["on_active"],
+            on_click=self.confirm_dependency_cleanup,
+        )
+        self.cleanup_dialog = ft.AlertDialog(
+            modal=True,
+            bgcolor=COLORS["panel"],
+            shape=ft.RoundedRectangleBorder(radius=20),
+            title=ft.Row(
+                [
+                    ft.Container(
+                        content=ft.Icon(
+                            ft.Icons.CLEANING_SERVICES_ROUNDED,
+                            size=21,
+                            color=COLORS["active"],
+                        ),
+                        alignment=ft.Alignment.CENTER,
+                        bgcolor=COLORS["active_bg"],
+                        border_radius=10,
+                        width=38,
+                        height=38,
+                    ),
+                    ft.Text(
+                        "清理旧版冗余依赖",
+                        size=19,
+                        weight=ft.FontWeight.W_600,
+                        color=COLORS["text"],
+                    ),
+                ],
+                spacing=11,
+            ),
+            content=ft.Column(
+                [
+                    self.cleanup_dialog_summary,
+                    self.cleanup_dialog_detail,
+                    ft.Text(
+                        "清理只作用于当前项目专属虚拟环境，不会影响系统全局 Python；过程会自动关闭并重启软件。",
+                        size=11,
+                        color=COLORS["muted"],
+                    ),
+                    self.cleanup_dialog_message,
+                ],
+                spacing=10,
+                tight=True,
+                width=420,
+            ),
+            actions=[
+                ft.TextButton(content="取消", on_click=self.close_dependency_cleanup_dialog),
+                self.cleanup_confirm_button,
+            ],
+        )
         self.update_notice = ft.TextButton(
             content="",
             icon=ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
@@ -874,4 +990,5 @@ class AssistantDashboard(
         self.page.run_task(self._ui_update_pump)
         self.page.run_task(self._schedule_pump)
         self.page.run_task(self._startup_update_check)
+        self.page.run_task(self._startup_dependency_scan)
         self.page.run_task(self._startup_ocr_warmup)

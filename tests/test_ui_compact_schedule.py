@@ -139,6 +139,10 @@ class AccountCardResultTests(unittest.TestCase):
         state_store.record_task_completion(controller.MERCHANT_TASK, state, now)
         state_store.set_task_record_result(state, controller.MERCHANT_TASK, "blue_ticket_50")
         card = AccountCardView("角色一", "IOS", state, now)
+        all_text = ft.Text("全部")
+        hits_text = ft.Text("出货 (0)")
+        all_tab = ft.Container(content=all_text)
+        hits_tab = ft.Container(content=hits_text)
         page = SimpleNamespace(
             cards={("角色一", "IOS"): card},
             single_task_mode=False,
@@ -148,24 +152,44 @@ class AccountCardResultTests(unittest.TestCase):
             important_results_bar=ft.Container(),
             important_summary_text=ft.Text(),
             important_results_chips=ft.Row(),
-            important_filter_button=ft.Button(),
+            important_filter_button=ft.Container(),
+            _important_filter_all_tab=all_tab,
+            _important_filter_hits_tab=hits_tab,
+            _important_filter_all_text=all_text,
+            _important_filter_hits_text=hits_text,
             summary_text=ft.Text(),
             show_important_only=False,
+        )
+        page._sync_important_filter_control = (
+            lambda hit_cards: DailyPageMixin._sync_important_filter_control(page, hit_cards)
         )
 
         DailyPageMixin._refresh_task_summary(page)
 
         self.assertFalse(page.important_summary_text.visible)
-        self.assertEqual(page.important_filter_button.bgcolor, "transparent")
+        self.assertEqual(all_tab.bgcolor, COLORS["active"])
+        self.assertEqual(hits_tab.bgcolor, "transparent")
+        self.assertEqual(hits_text.value, "出货 (1)")
+        self.assertFalse(hits_tab.disabled)
         page.show_important_only = True
         DailyPageMixin._refresh_task_summary(page)
-        self.assertEqual(page.important_filter_button.content, "显示全部")
-        self.assertEqual(page.important_filter_button.bgcolor, COLORS["active"])
+        self.assertEqual(all_tab.bgcolor, "transparent")
+        self.assertEqual(hits_tab.bgcolor, COLORS["active"])
+        self.assertEqual(hits_text.value, "出货 (1)")
+        self.assertEqual(hits_text.color, COLORS["on_active"])
         bounty, title, ticket = page.important_results_chips.controls
         self.assertEqual(bounty.content.value, "现世勾协")
         self.assertEqual(title.value, "最低价")
         self.assertEqual(ticket.content.value, "蓝票  50 · 同")
         self.assertTrue(all(chip.bgcolor == COLORS["warning_bg"] for chip in (bounty, ticket)))
+
+        # 无任何出货角色时禁用「出货 (0)」并自动切回「全部」，避免空屏。
+        page.cards = {}
+        DailyPageMixin._refresh_task_summary(page)
+        self.assertFalse(page.show_important_only)
+        self.assertEqual(hits_text.value, "出货 (0)")
+        self.assertTrue(hits_tab.disabled)
+        self.assertEqual(all_tab.bgcolor, COLORS["active"])
 
     def test_merchant_follows_unavailable_visibility_setting(self):
         friday = datetime(2026, 8, 14, 10, 0, tzinfo=TZ)

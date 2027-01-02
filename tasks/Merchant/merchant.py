@@ -98,7 +98,7 @@ _ocr_engine = None
 
 
 def _get_ocr_engine():
-    """按需加载本地 PaddleOCR 模型。"""
+    """按需加载本地 RapidOCR 模型。"""
     global _ocr_engine
     if _ocr_engine is not None:
         return _ocr_engine
@@ -324,20 +324,41 @@ def _shard_matches(region, asset) -> bool:
 
 
 def _read_shard_number(region, pattern: str) -> Optional[int]:
-    """只识别定位好的单个数字串，拒绝截断、低置信度和冲突结果。"""
+    """只识别定位好的单个数字串；快速识别未命中时回退完整检测，拒绝截断和冲突结果。"""
     if not region.size:
         return None
     enlarged = cv2.resize(region, None, fx=OCR_SCALE, fy=OCR_SCALE, interpolation=cv2.INTER_CUBIC)
+    engine = _get_ocr_engine()
+    last_attempt: Optional[Tuple[str, float]] = None
     try:
-        result = _get_ocr_engine().ocr(enlarged, cls=False, det=False)
-        if not result or not result[0] or len(result[0]) != 1:
-            return None
-        text, confidence = result[0][0]
-        text = str(text).strip()
-        if float(confidence) >= ASSETS.SHARD_OCR_CONFIDENCE and re.fullmatch(pattern, text):
-            return int(text)
+        result = engine.ocr(enlarged, cls=False, det=False)
+        if result and result[0] and len(result[0]) == 1:
+            text, confidence = result[0][0]
+            text = str(text).strip()
+            conf = float(confidence)
+            last_attempt = (text, conf)
+            if conf >= ASSETS.SHARD_OCR_CONFIDENCE and re.fullmatch(pattern, text):
+                return int(text)
     except Exception as exc:
-        print(f"[WARN] 特惠黑碎数字识别失败：{exc}")
+        print(f"[WARN] 特惠黑碎快速数字识别失败：{exc}")
+
+    try:
+        result = engine.ocr(enlarged, cls=False, det=True)
+        if result and result[0] and len(result[0]) == 1:
+            text, confidence = result[0][0][1]
+            text = str(text).strip()
+            conf = float(confidence)
+            last_attempt = (text, conf)
+            if conf >= ASSETS.SHARD_OCR_CONFIDENCE and re.fullmatch(pattern, text):
+                return int(text)
+    except Exception as exc:
+        print(f"[WARN] 特惠黑碎完整数字识别失败：{exc}")
+
+    if last_attempt is not None:
+        print(
+            f"[WARN] 特惠黑碎数字识别未通过（文本={last_attempt[0]!r}，"
+            f"置信度={last_attempt[1]:.3f}，要求>={ASSETS.SHARD_OCR_CONFIDENCE:.2f}）"
+        )
     return None
 
 
@@ -685,43 +706,78 @@ def _open_merchant_page() -> RefreshState:
     return refresh_state
 
 
+def _shards_incomplete(shards: tuple[dict[str, Optional[int]], ...]) -> bool:
+    return any(None in offer.values() for offer in shards)
+
+
+def _merge_shard_offers(
+    current: tuple[dict[str, Optional[int]], ...],
+    candidate: tuple[dict[str, Optional[int]], ...],
+) -> tuple[dict[str, Optional[int]], ...]:
+    """优先保留信息更完整的特惠黑碎结果，避免后续帧闪光把已读清价格覆盖回未知。"""
+    if not candidate:
+        return current
+    if not current:
+        return candidate
+    if len(current) == len(candidate):
+        return tuple(
+            {
+                "count": old["count"] if old["count"] is not None else new["count"],
+                "price": old["price"] if old["price"] is not None else new["price"],
+            }
+            for old, new in zip(current, candidate)
+        )
+    old_known = sum(value is not None for offer in current for value in offer.values())
+    new_known = sum(value is not None for offer in candidate for value in offer.values())
+    return candidate if new_known >= old_known else current
+
+
 def _detect_shelf(timeout: float = DETECTION_WAIT_SECONDS) -> MerchantScan:
-    """蓝票命中后也要检查同一帧的特惠黑碎，两种价格独立记录。"""
+    """蓝票命中后也要检查同一帧的特惠黑碎，两种价格独立记录；黑碎未读清时继续在窗口内重试。"""
     deadline = time.monotonic() + timeout
     saw_frame = False
     saw_blue_ticket = False
     shards = ()
+    confirmed_ticket: Optional[MerchantScan] = None
     while time.monotonic() < deadline:
         frame = _take_frame()
         if frame is None:
             continue
         saw_frame = True
-        tickets = _find_blue_ticket_rects(frame)
-        if not shards or any(None in offer.values() for offer in shards):
-            found = _detect_special_shards(frame)
-            if found:
-                shards = found
-        saw_blue_ticket = saw_blue_ticket or bool(tickets)
-        detected_prices: list[str] = []
-        for ticket_rect, _ticket_score in tickets:
-            try:
-                price, _ = _classify_blue_ticket_price(frame, ticket_rect)
-            except Exception as exc:
-                print(f"[WARN] 蓝票价格检测异常，当前商品价格记为未知：{exc}")
-                price = None
-            if price is not None:
-                detected_prices.append(price)
-        if detected_prices:
-            unique_prices = set(detected_prices)
-            if len(unique_prices) != 1:
-                print(f"[WARN] 同一货架蓝票价格识别结果冲突：{sorted(unique_prices)}")
-                return MerchantScan(MerchantResult.UNKNOWN_PRICE, shards)
-            price = next(iter(unique_prices))
-            print(f"检测到 {price} 蓝票")
-            # 同一货架可能有多张票。保留读清的价格，但不可为此刷掉未读清的票。
-            return MerchantScan(MerchantResult(f"blue_ticket_{price}"), shards,
-                                incomplete_ticket=len(detected_prices) != len(tickets))
+        if not shards or _shards_incomplete(shards):
+            shards = _merge_shard_offers(shards, _detect_special_shards(frame))
 
+        if confirmed_ticket is None:
+            tickets = _find_blue_ticket_rects(frame)
+            saw_blue_ticket = saw_blue_ticket or bool(tickets)
+            detected_prices: list[str] = []
+            for ticket_rect, _ticket_score in tickets:
+                try:
+                    price, _ = _classify_blue_ticket_price(frame, ticket_rect)
+                except Exception as exc:
+                    print(f"[WARN] 蓝票价格检测异常，当前商品价格记为未知：{exc}")
+                    price = None
+                if price is not None:
+                    detected_prices.append(price)
+            if detected_prices:
+                unique_prices = set(detected_prices)
+                if len(unique_prices) != 1:
+                    print(f"[WARN] 同一货架蓝票价格识别结果冲突：{sorted(unique_prices)}")
+                    confirmed_ticket = MerchantScan(MerchantResult.UNKNOWN_PRICE)
+                else:
+                    price = next(iter(unique_prices))
+                    print(f"检测到 {price} 蓝票")
+                    # 同一货架可能有多张票。保留读清的价格，但不可为此刷掉未读清的票。
+                    confirmed_ticket = MerchantScan(
+                        MerchantResult(f"blue_ticket_{price}"),
+                        incomplete_ticket=len(detected_prices) != len(tickets),
+                    )
+
+        if confirmed_ticket is not None and not _shards_incomplete(shards):
+            return replace(confirmed_ticket, special_shards=shards)
+
+    if confirmed_ticket is not None:
+        return replace(confirmed_ticket, special_shards=shards)
     if not saw_frame:
         return MerchantScan(MerchantResult.ERROR)
     if saw_blue_ticket:

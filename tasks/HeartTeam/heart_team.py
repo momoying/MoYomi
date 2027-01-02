@@ -853,7 +853,7 @@ def _wait_for_template(
 
 
 def _get_ocr_engine():
-    """按需加载项目内置 PaddleOCR，避免队长流程承担初始化开销。"""
+    """按需加载项目内置 RapidOCR，避免队长流程承担初始化开销。"""
     global _ocr_engine
     if _ocr_engine is not None:
         return _ocr_engine

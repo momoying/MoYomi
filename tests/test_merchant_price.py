@@ -262,8 +262,43 @@ class SpecialShardTests(unittest.TestCase):
         self.shard(206, 375, None)
         for digit, score, expected in [("3", .99, 3), ("3", .52, None), ("4", .99, None), ("", .99, None)]:
             with self.subTest(digit=digit, score=score):
-                self.engine.ocr.side_effect = [[[(digit, score)]], [[("120", .4)]]]
+                # 依次模拟数量与价格的快速识别和完整识别，验证都不接受低置信度或非法数字。
+                responses = iter([
+                    [[(digit, score)]],
+                    *([[[[None, (digit, score)]]]] if expected is None else []),
+                    [[("120", .4)]],
+                    [[[None, ("120", .4)]]],
+                ])
+                self.engine.ocr.side_effect = lambda *_args, **_kwargs: next(responses)
                 self.assertEqual(merchant._detect_special_shards(self.frame), ({"count": expected, "price": None},))
+
+    def test_shard_number_falls_back_to_det_true_when_fast_ocr_fails(self):
+        self.shard(656, 403, 1)
+        self.engine.ocr.side_effect = [
+            [[("3", 0.65)]],
+            [[[[[0, 0], [10, 0], [10, 10], [0, 10]], ("36", 0.99)]]],
+        ]
+        self.assertEqual(merchant._detect_special_shards(self.frame), ({"count": 1, "price": 36},))
+        self.assertEqual(self.engine.ocr.call_count, 2)
+        self.assertFalse(self.engine.ocr.call_args_list[0].kwargs["det"])
+        self.assertTrue(self.engine.ocr.call_args_list[1].kwargs["det"])
+
+    def test_ticket_waits_for_following_frame_when_special_shard_price_is_unknown(self):
+        self.shard(656, 403, 1)
+        self.place(MerchantAssets.I_BLUE_TICKET, 875, 400)
+        with (
+            patch.object(merchant, "_take_frame", side_effect=[self.frame, self.frame]) as capture,
+            patch.object(merchant, "_classify_blue_ticket_price", return_value=("90", {})) as classify,
+            patch.object(
+                merchant,
+                "_detect_special_shards",
+                side_effect=[({"count": 1, "price": None},), ({"count": 1, "price": 36},)],
+            ),
+        ):
+            result = merchant._detect_shelf(timeout=1.0)
+        self.assertEqual(capture.call_count, 2)
+        classify.assert_called_once()
+        self.assertEqual(result, MerchantScan(MerchantResult.BLUE_TICKET_90, ({"count": 1, "price": 36},)))
 
     def test_only_empty_shelf_refreshes_and_refreshed_shelf_is_checked(self):
         empty = MerchantScan(MerchantResult.NO_BLUE_TICKET)

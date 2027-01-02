@@ -118,7 +118,8 @@ class HeartTeamTests(TestCase):
     def test_editor_search_drag_click_switch_and_task_settings(self):
         ui = self.dashboard()
         editor = ui.heart_editor
-        self.assertIs(ui.settings_content_host.content, editor.panel)
+        self.assertTrue(ui.settings_section_hosts["heart"].visible)
+        self.assertIs(ui.settings_section_hosts["heart"].content, editor.panel)
         self.assertIsNone(ui.settings_viewport.scroll)
         editor.search.value = "android"
         editor.search.on_change(None)

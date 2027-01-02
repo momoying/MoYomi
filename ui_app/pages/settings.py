@@ -74,8 +74,20 @@ class SettingsPageMixin:
             "wallpaper": self._build_wallpaper_settings_panel(),
             "update": self._build_update_settings_panel(),
         }
+        # 常驻挂载各设置子页并通过 visible 切换，避免切回时触发 Flet 0.86.1 双重补丁。
+        self.settings_section_hosts = {
+            key: ft.Container(
+                content=section_control,
+                expand=(key == "heart"),
+                visible=(key == self.active_settings_section),
+            )
+            for key, section_control in self.settings_sections.items()
+        }
         self.settings_content_host = ft.Container(
-            content=self.settings_sections[self.active_settings_section],
+            content=ft.Column(
+                list(self.settings_section_hosts.values()),
+                spacing=0,
+            ),
             expand=True,
         )
         self.settings_viewport = ft.Column(
@@ -150,7 +162,12 @@ class SettingsPageMixin:
         self.settings_viewport.scroll = None if section == "heart" else ft.ScrollMode.AUTO
         if section == "heart":
             self.heart_editor.reload()
-        self.settings_content_host.content = self.settings_sections[section]
+        hosts = getattr(self, "settings_section_hosts", None)
+        if hosts is not None:
+            for key, host in hosts.items():
+                host.visible = key == section
+        else:
+            self.settings_content_host.content = self.settings_sections[section]
         self._apply_settings_navigation_style()
         self._safe_update()
 
@@ -259,6 +276,7 @@ class SettingsPageMixin:
                     ],
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 ),
+                self.cleanup_deps_section,
             ],
             spacing=8,
         )
@@ -285,6 +303,98 @@ class SettingsPageMixin:
 
     async def _startup_update_check(self) -> None:
         await self._check_for_updates(silent=True)
+
+
+    async def _startup_dependency_scan(self) -> None:
+        """启动后在后台检测项目私有环境中的旧版冗余依赖，避免阻塞首帧。"""
+        redundant = await asyncio.to_thread(updater.find_redundant_dependencies)
+        self._apply_redundant_dependencies(redundant)
+        self._safe_update()
+
+
+    def _apply_redundant_dependencies(
+        self,
+        redundant: updater.RedundantDependencies,
+    ) -> None:
+        self._redundant_dependencies = redundant
+        section = getattr(self, "cleanup_deps_section", None)
+        status = getattr(self, "cleanup_deps_status", None)
+        if section is None or status is None:
+            return
+        if not redundant.has_items:
+            section.visible = False
+            return
+        parts = []
+        if redundant.packages:
+            parts.append(f"{len(redundant.packages)} 个旧版冗余依赖")
+        if redundant.model_dirs:
+            parts.append(f"{len(redundant.model_dirs)} 个旧模型目录")
+        size_text = (
+            f"（约 {updater.format_size_mb(redundant.estimated_bytes)}）"
+            if redundant.estimated_bytes > 0
+            else ""
+        )
+        status.value = f"检测到{'和'.join(parts)}{size_text}，清理后可释放空间。"
+        section.visible = True
+
+
+    def open_dependency_cleanup_dialog(self, _event: Any = None) -> None:
+        redundant = getattr(self, "_redundant_dependencies", updater.RedundantDependencies())
+        if not redundant.has_items:
+            return
+        parts = []
+        if redundant.packages:
+            parts.append(f"{len(redundant.packages)} 个不再使用的旧版依赖包")
+        if redundant.model_dirs:
+            parts.append(f"{len(redundant.model_dirs)} 个旧版 PaddleOCR 模型目录")
+        size_text = (
+            f"，预计释放约 {updater.format_size_mb(redundant.estimated_bytes)}"
+            if redundant.estimated_bytes > 0
+            else ""
+        )
+        self.cleanup_dialog_summary.value = f"将清理{'、'.join(parts)}{size_text}。"
+        preview_items = list(redundant.packages[:8])
+        if len(redundant.packages) > 8:
+            preview_items.append(f"等共 {len(redundant.packages)} 项")
+        if redundant.model_dirs:
+            preview_items.extend(redundant.model_dirs)
+        self.cleanup_dialog_detail.value = "包含：" + "、".join(preview_items)
+        self.cleanup_dialog_message.value = ""
+        self.cleanup_dialog_message.color = COLORS["muted"]
+        self.cleanup_confirm_button.disabled = bool(self.running or self.tool_running)
+        self._show_dialog_safe(self.cleanup_dialog)
+
+
+    def close_dependency_cleanup_dialog(self, _event: Any = None) -> None:
+        self.cleanup_dialog.open = False
+        self._safe_update()
+
+
+    async def confirm_dependency_cleanup(self, _event: Any = None) -> None:
+        if self.running or self.tool_running:
+            self.cleanup_dialog_message.value = "请先停止正在运行的任务或小工具"
+            self.cleanup_dialog_message.color = COLORS["warning"]
+            self._safe_update()
+            return
+        self.cleanup_confirm_button.disabled = True
+        self.cleanup_dialog_message.value = "正在启动清理程序并准备重启…"
+        self.cleanup_dialog_message.color = COLORS["text"]
+        self._safe_update()
+        try:
+            updater.launch_dependency_cleanup()
+        except Exception as exc:
+            self.cleanup_confirm_button.disabled = False
+            self.cleanup_dialog_message.value = f"无法启动清理：{exc}"
+            self.cleanup_dialog_message.color = COLORS["error"]
+            self._safe_update()
+            return
+        try:
+            self.page.window.prevent_close = False
+            await asyncio.wait_for(self.page.window.destroy(), timeout=2.0)
+        except Exception:
+            pass
+        finally:
+            os._exit(0)
 
 
     async def check_for_updates(self, _event: Any = None) -> None:
@@ -1234,6 +1344,9 @@ class SettingsPageMixin:
     def _set_global_settings_disabled(self, disabled: bool) -> None:
         for control in self.global_setting_controls:
             control.disabled = disabled
+        cleanup_button = getattr(self, "cleanup_deps_button", None)
+        if cleanup_button is not None:
+            cleanup_button.disabled = disabled
         if hasattr(self, "task_settings_form"):
             self.task_settings_form.disabled = self.running
         if hasattr(self, "heart_editor"):

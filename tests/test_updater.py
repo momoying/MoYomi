@@ -683,5 +683,218 @@ class ArchiveTests(unittest.TestCase):
             self.assertFalse((root / ".moyomi-version.json").exists())
 
 
+class DependencySyncAndCleanupTests(unittest.TestCase):
+    @staticmethod
+    def _fake_dist(name: str, requires: tuple[str, ...] = (), files: tuple[Path, ...] = ()):
+        class _Dist:
+            def __init__(self):
+                self.metadata = {"Name": name}
+                self.requires = list(requires)
+                self.files = list(files)
+
+            def locate_file(self, path):
+                return path
+
+        return _Dist()
+
+    def test_private_environment_detection_guards_system_python(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            app = base / "MoYomi" / "app"
+            app.mkdir(parents=True)
+            venv_py = app / ".venv" / "Scripts" / "python.exe"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.touch()
+            portable_py = base / "MoYomi" / "runtime" / "python.exe"
+            portable_py.parent.mkdir(parents=True)
+            portable_py.touch()
+            global_py = base / "Python312" / "python.exe"
+            global_py.parent.mkdir(parents=True)
+            global_py.touch()
+
+            self.assertTrue(updater.is_private_python_environment(str(venv_py), app))
+            self.assertTrue(updater.is_private_python_environment(str(portable_py), app))
+            self.assertFalse(updater.is_private_python_environment(str(global_py), app))
+            with self.assertRaisesRegex(updater.UpdateError, "专属虚拟环境"):
+                updater.launch_dependency_cleanup(root=app, python_executable=str(global_py))
+
+    def test_apply_update_runs_installer_when_only_requirements_common_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "app"
+            root.mkdir()
+            (root / "requirements.txt").write_bytes(b"-r requirements-common.txt\nrapidocr==3.10.1\n")
+            (root / "requirements-common.txt").write_bytes(b"opencv-python==4.11.0.86\n")
+            updater._save_state(root / ".moyomi-version.json", {"version": "1.9.3"})
+
+            archive_path = base / "ota.zip"
+            _write_ota_zip(
+                archive_path,
+                {"requirements-common.txt": b"opencv-python-headless==4.11.0.86\n"},
+                from_version="1.9.3",
+                to_version="1.9.4",
+                base_files={
+                    "requirements-common.txt": b"opencv-python==4.11.0.86\n",
+                },
+            )
+            installer = mock.Mock()
+            ok = updater.apply_update(
+                archive_path,
+                root,
+                "python",
+                "1.9.4",
+                restart=False,
+                requirements_installer=installer,
+            )
+            self.assertTrue(ok)
+            installer.assert_called_once_with("python", root / "requirements.txt")
+
+    def test_find_and_prune_redundant_dependencies_reinstalls_headless_opencv_and_removes_legacy_models(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "app"
+            root.mkdir()
+            venv_py = root / ".venv" / "Scripts" / "python.exe"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.touch()
+            (root / "requirements.txt").write_text(
+                "-r requirements-common.txt\nrapidocr==3.10.1\n",
+                encoding="utf-8",
+            )
+            (root / "requirements-common.txt").write_text(
+                "numpy==1.26.4\nopencv-python-headless==4.11.0.86\n",
+                encoding="utf-8",
+            )
+            legacy_dir = root / "models" / "ch_PP-OCRv4_det_infer"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "inference.pdiparams").write_bytes(b"x" * 2048)
+            onnx_file = root / "models" / "ch_PP-OCRv4_det_mobile.onnx"
+            onnx_file.write_bytes(b"onnx")
+
+            orphan_blob = root / "fake_scipy.bin"
+            orphan_blob.write_bytes(b"y" * 4096)
+            dists = [
+                self._fake_dist("pip"),
+                self._fake_dist("setuptools"),
+                self._fake_dist("rapidocr", ("pyclipper>=1.2", "opencv-python-headless>=4.5", 'khatt; extra == "rtl"')),
+                self._fake_dist("pyclipper"),
+                self._fake_dist("numpy"),
+                self._fake_dist("opencv-python-headless"),
+                self._fake_dist("opencv-python"),
+                self._fake_dist("scipy", files=(orphan_blob,)),
+                self._fake_dist("imgaug", ("opencv-python",)),
+            ]
+
+            redundant = updater.find_redundant_dependencies(
+                root, python_executable=str(venv_py), distributions=dists
+            )
+            self.assertEqual(redundant.packages, ("imgaug", "opencv-python", "scipy"))
+            self.assertEqual(redundant.model_dirs, ("ch_PP-OCRv4_det_infer",))
+            self.assertEqual(redundant.estimated_bytes, 6144)
+
+            commands = []
+
+            def fake_run(cmd, **_kwargs):
+                commands.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            cleaned = updater._prune_redundant_dependencies(
+                str(venv_py),
+                root,
+                runner=fake_run,
+                finder=lambda *_args, **_kwargs: redundant,
+            )
+            self.assertEqual(cleaned, redundant)
+            self.assertEqual(
+                commands,
+                [
+                    [str(venv_py), "-m", "pip", "uninstall", "-y", "imgaug", "opencv-python", "scipy"],
+                    [
+                        str(venv_py),
+                        "-m",
+                        "pip",
+                        "install",
+                        "--force-reinstall",
+                        "--no-deps",
+                        "opencv-python-headless==4.11.0.86",
+                    ],
+                ],
+            )
+            self.assertFalse(legacy_dir.exists())
+            self.assertTrue(onnx_file.is_file())
+
+    def test_apply_dependency_cleanup_records_human_readable_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "app"
+            root.mkdir()
+            redundant = updater.RedundantDependencies(
+                packages=("imgaug", "scipy"),
+                model_dirs=("ch_PP-OCRv4_det_infer",),
+                estimated_bytes=120 * 1024 * 1024,
+            )
+            ok = updater.apply_dependency_cleanup(
+                root,
+                "python",
+                restart=False,
+                pruner=lambda *_args: redundant,
+            )
+            self.assertTrue(ok)
+            saved = updater.consume_update_result(root / "config" / "update_state.json")
+            self.assertEqual(saved["status"], "success")
+            self.assertIn("2 个旧版冗余依赖", saved["message"])
+            self.assertIn("1 个旧模型目录", saved["message"])
+            self.assertIn("120 MB", saved["message"])
+
+    def test_ui_cleanup_section_hides_when_clean_and_opens_dialog_when_redundant(self):
+        import asyncio
+        from types import SimpleNamespace
+        import ui
+
+        dashboard = ui.AssistantDashboard.__new__(ui.AssistantDashboard)
+        dashboard.running = False
+        dashboard.tool_running = False
+        dashboard.cleanup_deps_section = SimpleNamespace(visible=False)
+        dashboard.cleanup_deps_status = SimpleNamespace(value="")
+        dashboard.cleanup_dialog = SimpleNamespace(open=False)
+        dashboard.cleanup_dialog_summary = SimpleNamespace(value="")
+        dashboard.cleanup_dialog_detail = SimpleNamespace(value="")
+        dashboard.cleanup_dialog_message = SimpleNamespace(value="", color=None)
+        dashboard.cleanup_confirm_button = SimpleNamespace(disabled=False)
+        dashboard._show_dialog_safe = mock.Mock()
+        dashboard._safe_update = mock.Mock()
+        dashboard.page = SimpleNamespace(
+            window=SimpleNamespace(prevent_close=True, destroy=mock.AsyncMock())
+        )
+
+        # 环境干净时保持隐藏。
+        dashboard._apply_redundant_dependencies(updater.RedundantDependencies())
+        self.assertFalse(dashboard.cleanup_deps_section.visible)
+
+        # 检测到冗余包与旧模型时展示入口并填充确认弹窗。
+        redundant = updater.RedundantDependencies(
+            packages=("imgaug", "scipy"),
+            model_dirs=("ch_PP-OCRv4_det_infer",),
+            estimated_bytes=217 * 1024 * 1024,
+        )
+        dashboard._apply_redundant_dependencies(redundant)
+        self.assertTrue(dashboard.cleanup_deps_section.visible)
+        self.assertIn("2 个旧版冗余依赖", dashboard.cleanup_deps_status.value)
+        self.assertIn("217 MB", dashboard.cleanup_deps_status.value)
+
+        dashboard.open_dependency_cleanup_dialog()
+        dashboard._show_dialog_safe.assert_called_once_with(dashboard.cleanup_dialog)
+        self.assertIn("imgaug", dashboard.cleanup_dialog_detail.value)
+
+        # 确认清理时启动外部清理脚本、解除关闭拦截并销毁窗口。
+        with (
+            mock.patch.object(updater, "launch_dependency_cleanup") as launch,
+            mock.patch("ui_app.pages.settings.os._exit") as exit_mock,
+        ):
+            asyncio.run(dashboard.confirm_dependency_cleanup())
+        launch.assert_called_once_with()
+        self.assertFalse(dashboard.page.window.prevent_close)
+        dashboard.page.window.destroy.assert_awaited_once_with()
+        exit_mock.assert_called_once_with(0)
+
+
 if __name__ == "__main__":
     unittest.main()

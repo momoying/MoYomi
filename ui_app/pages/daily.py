@@ -227,9 +227,11 @@ class DailyPageMixin:
                         spacing=7,
                         expand=True,
                     ),
+                    ft.Container(width=1, height=18, bgcolor=COLORS["border"]),
                     self.important_filter_button,
                 ],
-                spacing=8,
+                spacing=10,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
         )
         self.environment_message = ft.Text(size=12, color=COLORS["warning"], expand=True)
@@ -787,22 +789,79 @@ class DailyPageMixin:
             self.important_summary_text.visible = True
             if hasattr(self, "important_results_chips"):
                 self.important_results_chips.controls.clear()
-        active = self.show_important_only
-        button = self.important_filter_button
-        button.content = "显示全部" if active else "只看有结果"
-        button.icon = ft.Icons.FILTER_ALT_OFF_ROUNDED if active else ft.Icons.FILTER_ALT_ROUNDED
-        button.tooltip = "显示全部角色" if active else "只显示发现勾协、蓝票或特惠黑碎的角色"
-        button.color = COLORS["on_active"] if active else COLORS["active"]
-        button.bgcolor = COLORS["active"] if active else "transparent"
+        hit_cards = sum(
+            bool(card.important_result_labels())
+            for card in self.cards.values()
+        )
+        if hit_cards == 0 and self.show_important_only:
+            self.show_important_only = False
+            if hasattr(self, "_apply_task_visibility"):
+                self._apply_task_visibility()
+        DailyPageMixin._sync_important_filter_control(self, hit_cards)
 
 
-    def toggle_important_filter(self, _event: Any = None) -> None:
+    def _sync_important_filter_control(self, hit_cards: int) -> None:
+        """同步「全部 | 出货 (N)」分段切换的外观、计数与禁用状态。"""
+        active = bool(self.show_important_only) and hit_cards > 0
+        all_tab = getattr(self, "_important_filter_all_tab", None)
+        hits_tab = getattr(self, "_important_filter_hits_tab", None)
+        all_text = getattr(self, "_important_filter_all_text", None)
+        hits_text = getattr(self, "_important_filter_hits_text", None)
+        container = getattr(self, "important_filter_button", None)
+        if all_tab is not None and hits_tab is not None and all_text is not None and hits_text is not None:
+            if container is not None:
+                container.bgcolor = with_alpha(COLORS["panel"], "CC")
+                container.border = ft.Border.all(
+                    1,
+                    with_alpha(COLORS["active"], "66") if hit_cards > 0 else COLORS["border"],
+                )
+            all_tab.bgcolor = "transparent" if active else COLORS["active"]
+            all_text.color = COLORS["text"] if active else COLORS["on_active"]
+            all_text.weight = ft.FontWeight.W_500 if active else ft.FontWeight.W_600
+
+            hits_text.value = f"出货 ({hit_cards})"
+            hits_tab.disabled = hit_cards == 0
+            if hit_cards == 0:
+                hits_tab.bgcolor = "transparent"
+                hits_text.color = COLORS["muted"]
+                hits_text.weight = ft.FontWeight.W_500
+                hits_tab.tooltip = "当前暂无出货角色"
+            elif active:
+                hits_tab.bgcolor = COLORS["active"]
+                hits_text.color = COLORS["on_active"]
+                hits_text.weight = ft.FontWeight.W_600
+                hits_tab.tooltip = "当前仅显示出货角色，点击「全部」恢复完整列表"
+            else:
+                hits_tab.bgcolor = "transparent"
+                hits_text.color = COLORS["text"]
+                hits_text.weight = ft.FontWeight.W_500
+                hits_tab.tooltip = "只显示发现勾协、蓝票或特惠黑碎的角色"
+            return
+
+        # 兼容精简测试桩（直接挂单个 Button/SimpleNamespace 的旧测试）。
+        if container is not None:
+            container.content = f"出货 ({hit_cards})" if active else "全部"
+            container.bgcolor = COLORS["active"] if active else "transparent"
+
+
+    def _set_important_filter(self, only_hits: bool) -> None:
         if self.task_mode != controller.DAILY_MODE:
             return
-        self.show_important_only = not self.show_important_only
+        hit_cards = sum(
+            bool(card.important_result_labels())
+            for card in self.cards.values()
+        )
+        target = bool(only_hits) and hit_cards > 0
+        if target == self.show_important_only:
+            return
+        self.show_important_only = target
         self._apply_task_visibility()
         self._refresh_task_summary()
         self._safe_update()
+
+
+    def toggle_important_filter(self, _event: Any = None) -> None:
+        self._set_important_filter(not self.show_important_only)
 
 
     def refresh_status(self, _event: Any = None) -> None:

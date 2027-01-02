@@ -1,3 +1,4 @@
-# 默认CPU依赖：没有NVIDIA独显的电脑使用本文件。
+# 默认全平台依赖：统一使用轻量 RapidOCR + ONNX Runtime（无需区分 CPU/GPU 依赖）。
 -r requirements-common.txt
-paddlepaddle==2.6.2
+rapidocr==3.10.1
+onnxruntime==1.32.0

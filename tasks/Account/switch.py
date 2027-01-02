@@ -97,7 +97,7 @@ _ocr_engine = None
 
 
 def _get_ocr_engine():
-    """按需加载本地 PaddleOCR 模型，避免仅导入模块时初始化模型。"""
+    """按需加载本地 RapidOCR 模型，避免仅导入模块时初始化模型。"""
     global _ocr_engine
     if _ocr_engine is not None:
         return _ocr_engine
@@ -318,7 +318,7 @@ def _tight_text_crop(crop):
 
 
 def _parse_rec_only_result(result) -> tuple[str, float]:
-    """解析 PaddleOCR det=False 的输出 [[(text, confidence)]]。"""
+    """解析 OCR 仅识别模式（det=False）的输出 [[(text, confidence)]]。"""
     try:
         first_line = result[0][0]
         text, confidence = first_line[0], first_line[1]

@@ -258,18 +258,14 @@ def build_detection_summary(
     if bounty_targets:
         lines.extend([
             "## 悬赏检测",
-            f"统计范围：同区 {sum(region == '同区' for _, region in bounty_targets)} / "
-            f"跨区 {sum(region == '跨区' for _, region in bounty_targets)}，合计 {len(bounty_targets)} 个角色。",
-            "",
             *(f"- {label}：{bounty_counts[key]}" for key, label in BOUNTY_RESULTS.items()),
         ])
     if merchant_records:
         if lines:
             lines.append("")
         lines.append("## 奸商检测 · 最低总价")
-        for kind, (price, (_, system, region)) in plan.best.items():
-            zone = "同区" if region == "same" else "跨区"
-            lines.append(f"- {GOODS[kind]}：{price} 勾玉（{system} {zone}）")
+        for kind, (price, _owner) in plan.best.items():
+            lines.append(f"- {GOODS[kind]}：{price} 勾玉")
         if not plan.best:
             lines.append("- 暂无已确认价格")
         if any(r.get("merchant_result") == "unknown_price" for r in merchant_records.values()):

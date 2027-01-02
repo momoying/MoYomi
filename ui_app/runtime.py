@@ -155,9 +155,12 @@ class UiRuntimeMixin:
         }.get(level, COLORS["muted"])
         marker = {"WARN": "提醒 · ", "ERROR": "错误 · ", "DEBUG": "[DEBUG] "}.get(level, "")
         rendered = f"{timestamp} {marker}{message}"
+        log_sequence = getattr(self, "daily_log_sequence", 0) + 1
+        self.daily_log_sequence = log_sequence
         self.log_view.controls.append(
             ft.Text(
                 rendered,
+                key=f"daily-log-{log_sequence}",
                 size=LOG_TEXT_SIZE,
                 color=color,
                 selectable=True,
@@ -202,14 +205,15 @@ class UiRuntimeMixin:
             "ACTION": COLORS["done"],
         }.get(level, COLORS["muted"])
         rendered = message
-        logged_at = datetime.now()
+        # 统一对齐到秒，保证同一秒内的普通提示与带时间戳日志严格按入队序号排列。
+        logged_at = datetime.now().replace(microsecond=0)
         if not standardized:
             timestamp = logged_at.strftime("%H:%M:%S")
             rendered = f"{timestamp} [{level}] [{source}] {message}"
         else:
             parsed_time = datetime.strptime(message[:8], "%H:%M:%S").time()
             logged_at = datetime.combine(logged_at.date(), parsed_time)
-            now = datetime.now()
+            now = datetime.now().replace(microsecond=0)
             if logged_at - now > timedelta(hours=12):
                 logged_at -= timedelta(days=1)
             elif now - logged_at > timedelta(hours=12):
@@ -218,6 +222,7 @@ class UiRuntimeMixin:
         self.tool_log_sequence += 1
         control = ft.Text(
             rendered,
+            key=f"tool-log-{self.tool_log_sequence}",
             size=LOG_TEXT_SIZE,
             color=color,
             selectable=True,
@@ -305,7 +310,7 @@ class UiRuntimeMixin:
 
 
     async def _startup_ocr_warmup(self) -> None:
-        """在后台线程延迟静默预热本地 OCR，避免首帧渲染和初始点击卡顿。"""
+        """在后台线程静默预热 RapidOCR；ONNX Runtime 释放 GIL，初始化不会卡顿界面。"""
         from module.ocr import warmup_ocr
 
         await asyncio.sleep(2.5)

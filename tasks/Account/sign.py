@@ -103,7 +103,7 @@ def normalize_region(region: str) -> Optional[str]:
 
 
 def _get_ocr_engine():
-    """按需加载本地 PaddleOCR 模型。"""
+    """按需加载本地 RapidOCR 模型。"""
     global _ocr_engine
     if _ocr_engine is not None:
         return _ocr_engine

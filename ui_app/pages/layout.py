@@ -195,8 +195,21 @@ class LayoutMixin:
             "tools": self._build_tools_page(),
             "settings": self._build_settings_page(),
         }
+        # 常驻挂载各主页面并通过 visible 切页，绕开 Flet 0.86.1 替换 Container.content 时的双重补丁 Bug。
+        self.section_hosts = {
+            key: ft.Container(
+                content=page_control,
+                expand=True,
+                visible=(key == self.active_section),
+            )
+            for key, page_control in self.section_pages.items()
+        }
         self.content_host = ft.Container(
-            content=self.section_pages["daily"],
+            content=ft.Stack(
+                list(self.section_hosts.values()),
+                fit=ft.StackFit.EXPAND,
+                expand=True,
+            ),
             padding=18,
             expand=True,
         )
@@ -307,7 +320,12 @@ class LayoutMixin:
         self.active_section = section
         if section == "settings" and self.active_settings_section == "heart":
             self.heart_editor.reload()
-        self.content_host.content = self.section_pages[section]
+        hosts = getattr(self, "section_hosts", None)
+        if hosts is not None:
+            for key, host in hosts.items():
+                host.visible = key == section
+        else:
+            self.content_host.content = self.section_pages[section]
         if section == "daily":
             self._refresh_environment_bar()
         self._apply_navigation_style()

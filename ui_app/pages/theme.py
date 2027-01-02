@@ -124,6 +124,15 @@ class ThemePageMixin:
             self.update_progress.color = COLORS["active"]
         if hasattr(self, "update_dialog"):
             self.update_dialog.bgcolor = COLORS["panel"]
+        if hasattr(self, "cleanup_dialog"):
+            self.cleanup_dialog.bgcolor = COLORS["panel"]
+        if hasattr(self, "cleanup_confirm_button"):
+            self.cleanup_confirm_button.bgcolor = COLORS["active"]
+            self.cleanup_confirm_button.color = COLORS["on_active"]
+        if hasattr(self, "_sync_important_filter_control") and hasattr(self, "cards"):
+            self._sync_important_filter_control(
+                sum(bool(card.important_result_labels()) for card in self.cards.values())
+            )
         self._apply_navigation_style()
         self._apply_settings_navigation_style()
 
@@ -145,6 +154,15 @@ class ThemePageMixin:
             self.update_progress.color = COLORS["active"]
         if hasattr(self, "update_dialog"):
             self.update_dialog.bgcolor = COLORS["panel"]
+        if hasattr(self, "cleanup_dialog"):
+            self.cleanup_dialog.bgcolor = COLORS["panel"]
+        if hasattr(self, "cleanup_confirm_button"):
+            self.cleanup_confirm_button.bgcolor = COLORS["active"]
+            self.cleanup_confirm_button.color = COLORS["on_active"]
+        if hasattr(self, "_sync_important_filter_control") and hasattr(self, "cards"):
+            self._sync_important_filter_control(
+                sum(bool(card.important_result_labels()) for card in self.cards.values())
+            )
 
 
     def _rebuild_theme_layout(self) -> None:
